@@ -13,6 +13,9 @@
  * 작업 비율: 탐색 search_pct %, 삽입 insert_pct %, 나머지가 삭제.
  * 기본값은 탐색 100 %.
  *
+ * 워커는 온라인 CPU에 하나씩 고정한다. 그래서 nthreads는 온라인 CPU
+ * 수를 넘을 수 없다.
+ *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
  *          ops,scan_ops,elapsed_ns
@@ -22,6 +25,7 @@
 #include <linux/atomic.h>
 #include <linux/cache.h>
 #include <linux/completion.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/hash.h>
@@ -132,6 +136,21 @@ static void __init stop_workers(unsigned int n)
 		wait_for_completion(&workers[i].done);
 }
 
+/*
+ * n번째(0부터) 온라인 CPU의 번호.
+ * 온라인 CPU 번호가 0부터 이어져 있지 않아도 맞는 CPU를 고른다.
+ */
+static unsigned int __init nth_online_cpu(unsigned int n)
+{
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu) {
+		if (!n--)
+			return cpu;
+	}
+	return cpumask_first(cpu_online_mask);
+}
+
 static int __init start_workers(void)
 {
 	unsigned int i;
@@ -150,6 +169,8 @@ static int __init start_workers(void)
 			stop_workers(i);
 			return PTR_ERR(task);
 		}
+		/* 워커마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다 */
+		kthread_bind(task, nth_online_cpu(i));
 		wake_up_process(task);
 	}
 	return 0;
@@ -202,6 +223,12 @@ static int __init check_params(void)
 {
 	if (nthreads < 1 || nthreads > BENCH_MAX_THREADS) {
 		pr_err("bench: nthreads must be 1..%d\n", BENCH_MAX_THREADS);
+		return -EINVAL;
+	}
+	/* CPU보다 워커가 많으면 한 CPU를 나눠 쓰게 되어 측정 의미가 없다 */
+	if (nthreads > num_online_cpus()) {
+		pr_err("bench: nthreads=%u exceeds %u online CPUs\n",
+		       nthreads, num_online_cpus());
 		return -EINVAL;
 	}
 	if (nkeys < 1 || nkeys > BENCH_MAX_NKEYS) {
