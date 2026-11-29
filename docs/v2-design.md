@@ -3,7 +3,8 @@
 > 담당: C 이우신 · 리뷰: B 이은찬
 > 기준 논문: Herlihy, Lev, Luchangco, Shavit, _A Simple Optimistic Skiplist Algorithm_ (SIROCCO 2007)
 > 상태: 초안. 구현 전에 B와 리뷰하고, "9. 아직 안 정한 것"을 팀과 확정한다.
-> 노드 구조는 B가 `feat/sl-v1`(`cd3d67e`)에 올린 `include/skiplist.h` 제안을 따른다.
+> 노드 구조는 `main`의 `include/skiplist.h`(PR #7)를 따른다.
+> 층 수 함수, 예약 키 처리, 테스트 방식은 v1(`ds/skiplist_v1.c`, PR #8)과 맞춘다.
 
 이 문서는 세 가지를 정한다: **의사코드**(우리 구조체 기준), **락 순서**, **메모리 순서**.
 알고리즘은 논문 그대로 따르고, 커널에 맞추느라 바꾼 부분은 8장에 따로 모았다.
@@ -167,7 +168,9 @@ search(key):
 
 ```
 insert(key):
-    top = random_level()                     # 가장 높은 층 번호, 0 ~ SL_MAX_LEVEL-1
+    if key == 0 or key == U64_MAX: return -EINVAL    # 예약 키 (4.8절)
+    height = sl2_random_height()             # 1 ~ SL_MAX_LEVEL (4.7절)
+    top = height - 1                         # 가장 높은 층 번호
     node = kmalloc(...)                      # 락을 잡기 전에 할당
     if node == NULL: return -ENOMEM
     node 초기화: key, height = top + 1, marked = false, fully_linked = false, 락 초기화
@@ -339,29 +342,44 @@ init():
     실패하면 -ENOMEM
 
 destroy():                       # 한 스레드만 호출한다. 락이 필요 없다
-    (검사 옵션이 켜져 있으면) 구조 검사를 먼저 돌린다 (10장)
     L0을 head부터 따라가며 모두 kfree (1024개마다 cond_resched)
     CPU별 지연 해제 목록을 모두 kfree
     (통계 옵션이 켜져 있으면) 재시도 횟수 등을 pr_info 한 줄로 출력
 ```
 
-### 4.7 random_level
+### 4.7 sl2_random_height — 층 수 정하기
 
-난수 하나를 받아 **아래쪽 비트가 1인 동안** 층을 올린다(p = 1/2). 난수 호출이 한 번이면 된다.
+v1의 `sl_random_height()`를 **그대로** 옮긴다. 층 분포가 같아야 v1과 v2의 차이가 락 효과만 남는다.
 
+```c
+static unsigned int sl2_random_height(void)
+{
+	u32 bits = get_random_u32();
+	unsigned int height = 1;
+
+	while (height < SL_MAX_LEVEL && (bits & 1U)) {
+		height++;
+		bits >>= 1;
+	}
+	return height;
+}
 ```
-random_level():
-    r = 난수 32비트
-    level = 0
-    while (r & 1) and level < SL_MAX_LEVEL-1:
-        level += 1
-        r >>= 1
-    return level
-```
 
-돌려주는 값은 가장 높은 층 번호다. 노드의 `height`는 여기에 1을 더한 값이다.
+- 난수 하나를 받아 **아래쪽 비트가 1인 동안** 층을 올린다(p = 1/2).
+- 돌려주는 값은 층의 개수(1 ~ 20)다. 가장 높은 층 번호는 `height - 1`이다.
+- v1 파일 안의 `static` 함수라서 가져다 쓸 수 없다. 지금은 복사하고, 공유 헤더로 옮길지는 B와 정한다(9장).
 
-난수원은 **v1과 같은 것을 써야 공정하다.** `include/skiplist.h`에 함께 두자고 B에게 제안한다(9장).
+### 4.8 예약 키
+
+측정 틀은 0과 `U64_MAX`를 넘기지 않는다. 그래도 v1과 반환값을 맞춘다.
+
+| 연산 | 예약 키가 들어오면 |
+|---|---|
+| `insert`, `remove` | `-EINVAL` |
+| `search` | `false` |
+| `range` | `lo > hi`이면 0. `lo == 0`이면 1부터 센다 |
+
+검사는 각 연산의 맨 앞, 락을 잡기 전에 한다.
 
 ---
 
@@ -492,8 +510,10 @@ static void gc_push(struct sl2_node *n)
 
 1. **메모리가 측정 내내 늘어난다.** 0·50·50 조건에서 remove가 초당 수백만 번 성공하면 3초에 수백 MB가 쌓일 수 있다.
    VM 메모리(4GB)를 넘기지 않는지 `nkeys`와 스레드 수를 올려 가며 확인한다.
-2. **공정성.** 다른 구현은 측정 중에 `kfree` 비용을 내는데 v2는 내지 않는다. v2에 유리한 차이다.
-   반대로 v2는 해제된 메모리를 재사용하지 못해 매번 새(캐시에 없는) 메모리를 받는다.
+2. **공정성.** v1도 지운 노드를 `destroy`까지 모아 두므로 v1과 v2 사이는 조건이 같다.
+   rbtree(`ds/rbtree_lock.c`)는 락을 푼 뒤 바로 `kfree`한다. rbtree만 측정 중에 해제 비용을 낸다.
+   반대로 skip list 쪽은 해제된 메모리를 재사용하지 못해 매번 새(캐시에 없는) 메모리를 받는다.
+   어느 쪽으로 맞출지, 그대로 두고 한계로 밝힐지는 팀이 정한다(9장).
 
 메모리가 감당이 안 되면 대안은 RCU다: 각 연산을 `rcu_read_lock()`으로 감싸고 `kfree_rcu()`로 해제한다.
 팀 규칙("destroy에서 일괄 해제")을 바꾸는 일이라 먼저 팀과 상의한다(9장).
@@ -522,9 +542,9 @@ static void gc_push(struct sl2_node *n)
 
 | #   | 질문                                                  | 누구와 | 제안                                                                                                    |
 | --- | ----------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------- |
-| 1   | v2가 `struct sl_node`를 끝에 품는 방식에 B가 동의하나 | B      | 2장대로. B의 헤더와 검사 함수는 고치지 않는다. 5.15에서 경고 없이 빌드되는지 1단계에서 확인             |
-| 2   | `random_level`의 난수원과 위치                        | B      | `include/skiplist.h`에 함께 둔다. 5.4와 5.15에 다 있는 것(`get_random_u32()` 등)으로                    |
-| 3   | `feat/sl-v1`이 `main`에 언제 들어오나                 | A, B   | v2는 `skiplist.h`와 `tests/skiplist_validate.c`에 의존한다. 병합 전에는 v2 브랜치를 그 위에 올려야 한다 |
+| 1   | v2가 `struct sl_node`를 끝에 품는 방식에 B가 동의하나 | B | 2장대로. B의 헤더와 검사 함수는 고치지 않는다. 5.15에서 경고 없이 빌드되는지 1단계에서 확인 |
+| 2   | 층 수 함수를 공유 헤더로 옮기나 | B | 지금은 v1의 `sl_random_height()`를 v2에 복사한다(4.7절). `include/skiplist.h`의 `static inline`으로 옮기면 한 벌로 줄어든다 |
+| 3   | 해제 시점이 구현마다 다른 것을 어떻게 하나 | A | v1·v2는 `destroy`까지 미루고 rbtree는 바로 `kfree`한다(7장). 전부 미루도록 맞추거나, 그대로 두고 발표에서 한계로 밝힌다 |
 | 4   | 지연 해제의 메모리 사용량이 감당되나                  | A      | 100만 키 · 8스레드 · 0·50·50에서 실측 후 결정. 안 되면 `kfree_rcu`                                      |
 | 5   | 커널 5.4 빌드 호환을 계속 지키나                      | A      | 환경을 5.15로 통일했다면 문서(README, CLAUDE.md) 갱신 필요                                              |
 | 6   | ARM64에서 스트레스 테스트를 누가 돌리나               | A      | 최종 측정 머신이 ARM64라면 v2 PR마다 한 번씩                                                            |
@@ -543,35 +563,53 @@ static void gc_push(struct sl2_node *n)
 
 PR은 단계 하나씩 작게 올린다. 각 단계는 앞 단계가 통과한 뒤에 시작한다.
 
-| 단계 | 내용                                                              | 확인 방법                                                                                                             |
-| ---- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| 0    | 이 문서                                                           | B 리뷰, 9장 확정                                                                                                      |
-| 1    | `init` / `destroy` / `search` / `insert` + Makefile의 `bench_sl2` | 지금 harness로 가능: 미리 채우기가 insert를, 워커가 search를 부른다. `nthreads=1,2,4,8`에서 RESULT 출력, `rmmod` 정상 |
-| 2    | `remove` + 지연 해제                                              | harness가 삭제를 섞기 전이면 모듈 안에 임시 자체 검사(넣고 지우고 개수 확인)를 둔다                                   |
-| 3    | `range`                                                           | 미리 채운 뒤 `range(1, 2 × nkeys) == nkeys`                                                                           |
-| 4    | 스트레스 테스트 통과                                              | B의 테스트(같은 키 겹침 포함) 10번 연속, 개수가 v1과 일치                                                             |
-| 5    | 통계 카운터                                                       | 옵션을 끈 빌드에서 처리량이 그대로인지 확인                                                                           |
+| 단계 | 내용 | 확인 방법 |
+|---|---|---|
+| 0 | 이 문서 | B 리뷰, 9장 확정 |
+| 1 | `init` / `destroy` / `search` / `insert` + Makefile의 `bench_sl2` | 측정 틀 기본값(탐색 100%): 미리 채우기가 insert를, 워커가 search를 부른다. `nthreads=1,2,4,8`에서 RESULT 출력, `rmmod` 정상 |
+| 2 | `remove` + 지연 해제 | 측정 틀에 `search_pct=50 insert_pct=25`를 줘서 삭제를 섞는다. `errors=0`인지 본다 |
+| 3 | `range` | 단일 스레드 테스트에서 넣은 개수와 `range` 결과가 같은지 확인 |
+| 4 | v2 테스트 모듈 | 아래 "테스트 모듈". 같은 키가 겹치는 동시성 테스트 10번 연속 통과 |
+| 5 | 통계 카운터 | 옵션을 끈 빌드에서 처리량이 그대로인지 확인 |
 
 매 단계 공통
 
 - `nkeys=1000`부터 시작해 1만 → 10만 → 100만으로 올린다.
 - 다른 터미널에 `dmesg -w`를 띄우고, `insmod` 전에 `sync`. 실험 전 VM 스냅샷.
 
-### 구조 검사 (B의 `sl_validate` 사용)
+### 측정 틀로 확인하는 것
 
-정지 상태(워커가 모두 끝난 뒤)에서 성립해야 하는 것:
-L0이 엄격한 오름차순 / 층 l의 노드가 층 l-1에도 있음 / 연결된 노드는 모두 `fully_linked`이고 `marked`가 아님 /
-L0 노드 수 = 성공한 insert − 성공한 remove.
+측정 틀(PR #9)은 RESULT 다음에 확인용 줄을 하나 더 남긴다.
 
-앞의 둘과 마지막은 B의 `sl_validate(head, expected_count)`가 확인한다. v2는 다음을 더한다.
+```
+bench: sl2: insert_ok=... remove_ok=... errors=... size=...
+```
 
-| 할 일       | 내용                                                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 표시 검사   | `sl_validate`는 `marked`·`fully_linked`를 모른다. L0을 돌며 두 표시를 확인하는 `sl2_check()`를 v2에 두고, 통과하면 `sl_validate(&head->base, count)`를 부른다 |
-| 개수 집계   | `expected_count`가 필요하다. insert·remove 성공 횟수를 CPU별로 세고 `destroy`에서 합친다                                                                      |
-| 호출 위치   | 측정 틀에 검사용 호출이 없다. 워커가 모두 끝난 뒤인 `destroy`에서 해제 전에 부르고, 결과를 `pr_info` 한 줄로 남긴다                                           |
-| 컴파일 옵션 | `-DSL2_CHECK`일 때만 켠다. 개수 집계가 측정에 끼어들지 않게 한다                                                                                              |
-| Makefile    | `bench_sl2-objs := harness/harness.o ds/skiplist_v2.o tests/skiplist_validate.o`                                                                              |
+- `errors`는 `ds_ops` 규칙에 없는 반환값의 개수다. **항상 0이어야 한다.**
+- `size`는 끝났을 때 들어 있어야 할 원소 수(`nkeys + insert_ok − remove_ok`)다.
+  측정 틀이 세어 주므로 v2가 성공 횟수를 따로 셀 필요가 없다.
+- 측정 틀은 구조 검사를 부르지 않는다. 구조가 깨졌는지는 아래 테스트 모듈로 본다.
 
-`sl_validate`의 전제 조건(B 문서): 동시 접근이 없어야 하고, 스핀락을 쥐지 않은 프로세스 문맥에서 불러야 한다.
-`destroy`는 두 조건을 모두 만족한다.
+### 테스트 모듈 (v1과 같은 방식)
+
+v1 테스트는 구현 파일을 통째로 포함해 내부 상태를 검사 함수에 넘긴다. v2도 같은 방식으로 만든다.
+
+```c
+/* tests/skiplist_v2_test.c */
+#include "skiplist_validate.h"
+#include "../ds/skiplist_v2.c"		/* 내부의 head에 접근하려고 포함한다 */
+```
+
+| 파일 | 내용 | 본뜬 것 |
+|---|---|---|
+| `tests/skiplist_v2_test.c` | 단일 스레드: 넣기·중복·찾기·지우기·range, 단계마다 구조 검사 | `tests/skiplist_v1_test.c` |
+| `tests/skiplist_v2_concurrent_test.c` | 스레드 4개가 같은 키 256개를 동시에 삽입 → 삭제 → 재삽입 | `tests/skiplist_v1_concurrent_test.c` |
+
+- Makefile에는 v1처럼 옵션으로 넣는다: `make SL_V2_TEST=1 SL_V2_CONCURRENT_TEST=1`.
+  테스트 모듈에는 `ds/skiplist_v2.o`를 따로 연결하지 않는다(포함했으므로). `tests/skiplist_validate.o`만 연결한다.
+- **구조 검사.** `sl_validate(&head->base, expected_count)`를 부른다. L0 오름차순, 층 포함 관계, 개수를 확인해 준다.
+- **표시 검사.** `sl_validate`는 `marked`·`fully_linked`를 모른다. L0을 돌며 연결된 노드가 모두
+  `fully_linked`이고 `marked`가 아닌지 보는 `sl2_check_flags()`를 테스트 파일에 둔다.
+- **전제 조건(B 문서).** 워커가 모두 끝난 뒤, 스핀락을 쥐지 않은 프로세스 문맥에서 부른다.
+- v1의 동시성 테스트는 단계마다 같은 종류의 연산만 경쟁시킨다. 삽입·삭제·탐색이 섞이는 경우는
+  측정 틀의 작업 비율(위)과 키를 1 ~ 64로 좁힌 실행(`nkeys=32`)으로 보완한다.
