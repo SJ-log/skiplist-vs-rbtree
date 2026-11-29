@@ -6,8 +6,12 @@
  * insmod 하면 측정을 한 번 돌리고 결과를 한 줄로 남긴다.
  *
  *   sudo insmod bench_xx.ko nthreads=4 nkeys=100000 duration_ms=3000
+ *                           search_pct=90 insert_pct=5
  *   dmesg | grep RESULT
  *   sudo rmmod bench_xx
+ *
+ * 작업 비율: 탐색 search_pct %, 삽입 insert_pct %, 나머지가 삭제.
+ * 기본값은 탐색 100 %.
  *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
@@ -46,11 +50,22 @@ static unsigned int duration_ms = 3000;
 module_param(duration_ms, uint, 0444);
 MODULE_PARM_DESC(duration_ms, "measurement time in milliseconds");
 
+static unsigned int search_pct = 100;
+module_param(search_pct, uint, 0444);
+MODULE_PARM_DESC(search_pct, "percent of operations that search");
+
+static unsigned int insert_pct;
+module_param(insert_pct, uint, 0444);
+MODULE_PARM_DESC(insert_pct, "percent that insert; the rest remove");
+
 /* false sharing을 막는 정렬 (ds_ops.h 참고) */
 struct bench_worker {
 	struct rnd_state rnd;
 	struct completion done;
 	u64 ops;
+	u64 ins_ok;	/* 성공한 삽입 */
+	u64 rem_ok;	/* 성공한 삭제 */
+	u64 errors;	/* ds_ops 규칙에 없는 반환값 */
 } __aligned(BENCH_CACHE_ALIGN);
 
 static struct bench_worker workers[BENCH_MAX_THREADS];
@@ -64,7 +79,9 @@ static int worker_fn(void *arg)
 {
 	struct bench_worker *w = arg;
 	u32 range = 2 * nkeys;
-	u64 ops = 0;
+	u32 search_thr = search_pct;
+	u32 insert_thr = search_pct + insert_pct;
+	u64 ops = 0, ins_ok = 0, rem_ok = 0, errors = 0;
 
 	if (atomic_inc_return(&nready) == (int)nthreads)
 		complete(&all_ready);
@@ -72,8 +89,24 @@ static int worker_fn(void *arg)
 
 	while (!READ_ONCE(stop_flag)) {
 		u64 key = 1 + prandom_u32_state(&w->rnd) % range;
+		u32 op = prandom_u32_state(&w->rnd) % 100;
+		int ret;
 
-		bench_ds.search(key);
+		if (op < search_thr) {
+			bench_ds.search(key);
+		} else if (op < insert_thr) {
+			ret = bench_ds.insert(key);
+			if (!ret)
+				ins_ok++;
+			else if (ret != -EEXIST)
+				errors++;
+		} else {
+			ret = bench_ds.remove(key);
+			if (!ret)
+				rem_ok++;
+			else if (ret != -ENOENT)
+				errors++;
+		}
 		ops++;
 		/* 이게 없으면 정지 신호를 줄 스레드가 CPU를 못 얻는다 */
 		if (!(ops & BENCH_RESCHED_MASK))
@@ -81,6 +114,9 @@ static int worker_fn(void *arg)
 	}
 
 	w->ops = ops;
+	w->ins_ok = ins_ok;
+	w->rem_ok = rem_ok;
+	w->errors = errors;
 	/* 커널 5.17부터는 kthread_complete_and_exit() */
 	complete_and_exit(&w->done, 0);
 }
@@ -120,22 +156,43 @@ static int __init start_workers(void)
 }
 
 /*
- * 짝수 키 2, 4, ..., 2 * nkeys 를 넣어 정확히 nkeys개로 시작한다.
- * 2단계에서 무작위 키로 채우도록 바꾼다.
+ * 무작위 키로 정확히 nkeys개가 들어갈 때까지 넣는다.
+ *
+ * 키 공간이 2 * nkeys라서 절반이 찬 상태로 시작한다. 그래서 삽입과
+ * 삭제가 각각 절반쯤 성공하고, 두 비율이 같으면 측정 중에도 원소 수가
+ * 대략 nkeys로 유지된다. 씨앗이 고정이라 모든 구현이 같은 키 집합으로
+ * 시작한다.
  */
 static int __init prefill(void)
 {
-	unsigned int i;
+	struct rnd_state rnd;
+	u32 range = 2 * nkeys;
+	/* 평균 1.4 * nkeys번이면 끝난다. 구현이 고장 나도 멈추게 한다 */
+	u64 max_tries = 64ULL * nkeys + 1024;
+	u64 tries;
+	unsigned int filled = 0;
 	int ret;
 
-	for (i = 1; i <= nkeys; i++) {
-		ret = bench_ds.insert(2ULL * i);
-		if (ret) {
+	prandom_seed_state(&rnd, BENCH_SEED);
+
+	for (tries = 0; filled < nkeys; tries++) {
+		u64 key = 1 + prandom_u32_state(&rnd) % range;
+
+		if (tries == max_tries) {
+			pr_err("bench: prefill stuck at %u of %u keys\n",
+			       filled, nkeys);
+			return -EIO;
+		}
+
+		ret = bench_ds.insert(key);
+		if (!ret) {
+			filled++;
+		} else if (ret != -EEXIST) {
 			pr_err("bench: prefill failed at key %llu: %d\n",
-			       2ULL * i, ret);
+			       key, ret);
 			return ret;
 		}
-		if (!(i & BENCH_RESCHED_MASK))
+		if (!(tries & BENCH_RESCHED_MASK))
 			cond_resched();
 	}
 	return 0;
@@ -156,12 +213,16 @@ static int __init check_params(void)
 		       BENCH_MAX_DURATION_MS);
 		return -EINVAL;
 	}
+	if (search_pct > 100 || insert_pct > 100 - search_pct) {
+		pr_err("bench: search_pct + insert_pct must be 0..100\n");
+		return -EINVAL;
+	}
 	return 0;
 }
 
 static int __init bench_init(void)
 {
-	u64 t0, t1, ops = 0;
+	u64 t0, t1, ops = 0, ins_ok = 0, rem_ok = 0, errors = 0;
 	unsigned int i;
 	int ret;
 
@@ -193,12 +254,21 @@ static int __init bench_init(void)
 	stop_workers(nthreads);
 	t1 = ktime_get_ns();
 
-	for (i = 0; i < nthreads; i++)
+	for (i = 0; i < nthreads; i++) {
 		ops += workers[i].ops;
+		ins_ok += workers[i].ins_ok;
+		rem_ok += workers[i].rem_ok;
+		errors += workers[i].errors;
+	}
 
-	/* 비율(100,0,0)과 scan_len, scan_ops 칸은 이후 단계에서 채운다 */
-	pr_info("RESULT,%s,%u,%u,100,0,0,0,%llu,0,%llu\n",
-		bench_ds.name, nthreads, nkeys, ops, t1 - t0);
+	/* scan_len, scan_ops 칸은 5단계에서 채운다 */
+	pr_info("RESULT,%s,%u,%u,%u,%u,%u,0,%llu,0,%llu\n",
+		bench_ds.name, nthreads, nkeys, search_pct, insert_pct,
+		100 - search_pct - insert_pct, ops, t1 - t0);
+	/* 확인용. size = 끝났을 때 들어 있어야 할 원소 수 */
+	pr_info("bench: %s: insert_ok=%llu remove_ok=%llu errors=%llu size=%llu\n",
+		bench_ds.name, ins_ok, rem_ok, errors,
+		nkeys + ins_ok - rem_ok);
 	return 0;
 
 err_destroy:
