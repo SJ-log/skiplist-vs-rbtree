@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""
+plot.py - run_bench.sh가 만든 CSV로 그래프를 그린다
+
+쓰는 법:
+    python3 scripts/plot.py results/bench_20261129_163000.csv
+    python3 scripts/plot.py results/bench_....csv -o figures --with-dummy
+
+원소 수(nkeys)마다 그림 두 장을, 전체에 대해 요약 표 하나를 만든다.
+    <이름>_nkeys<N>_throughput.png   스레드 수별 처리량
+    <이름>_nkeys<N>_speedup.png      1스레드의 몇 배인지 (확장성)
+    <이름>_summary.csv               조건별 평균, 표준편차, 배수
+
+그림 한 장에는 작업 비율(탐색·삽입·삭제)마다 칸이 하나씩 있다.
+선 하나가 구현 하나이고, 점은 반복 측정의 평균, 세로 막대는 표준편차다.
+처리량은 CSV의 ops와 elapsed_ns로 다시 계산한다 (ops / elapsed_ns * 1e9).
+
+dummy는 자료구조 없이 측정 틀만 도는 값이라 처리량 그림에서는 뺀다
+(--with-dummy로 넣을 수 있다). 확장성 그림에는 회색 점선으로 넣는다.
+이 VM에서 가능한 최대 확장을 보여 주는 기준선이기 때문이다.
+
+Ubuntu 20.04의 python3(3.8)와 python3-matplotlib(3.1)에서 돌게 썼다.
+    sudo apt install python3-matplotlib
+"""
+
+import argparse
+import csv
+import math
+import os
+import sys
+from collections import defaultdict
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")  # 화면 없이 파일로만 그린다
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
+except ImportError:
+    sys.exit("plot.py: matplotlib is not installed: sudo apt install python3-matplotlib")
+
+# 글자와 선의 색. 글자는 구현의 색을 입지 않는다
+INK = "#191919"
+INK2 = "#666666"
+GRID = "#e7e7e7"
+AXIS = "#c2c2c2"
+SURFACE = "#ffffff"
+
+# 색은 구현을 따라간다. 조건이 바뀌어도 같은 구현은 늘 같은 색이다.
+# 다섯 색은 색각 이상 시뮬레이션에서도 어느 둘이든 구분되는 조합으로
+# 골랐고, 모양이 다른 표식을 함께 써서 색만으로 구분하지 않게 했다.
+#   (ds 이름, 범례에 쓸 설명, 색, 표식)
+SERIES = [
+    ("rb", "rb: rbtree + spinlock", "#ec4647", "s"),
+    ("rbw", "rbw: rbtree + rwlock", "#f2a600", "D"),
+    ("sl1", "sl1: skip list, one lock", "#00b894", "^"),
+    ("xa", "xa: xarray", "#008a17", "v"),
+    ("sl2", "sl2: skip list, per-node locks", "#257de0", "o"),
+]
+# 위 목록에 없는 이름이 나오면 차례로 쓴다
+EXTRA_STYLES = [("#6a4ce2", "P"), ("#ee7fac", "X"), ("#f47230", "h")]
+
+DUMMY = "dummy"
+DUMMY_LABEL = "dummy: harness only (scaling ceiling)"
+
+NEED_COLUMNS = ["ds", "threads", "nkeys", "search", "insert", "remove", "ops", "elapsed_ns"]
+
+
+def die(msg):
+    sys.exit("plot.py: " + msg)
+
+
+def load_rows(path):
+    """CSV를 읽어 측정 한 번을 dict 하나로 만든다."""
+    rows = []
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        if "mean_ops_per_sec" in fields:
+            die("%s is a summary written by plot.py: "
+                "pass the CSV from run_bench.sh instead" % path)
+        missing = [c for c in NEED_COLUMNS if c not in fields]
+        if missing:
+            die("%s: missing column(s): %s" % (path, ", ".join(missing)))
+        for lineno, r in enumerate(reader, start=2):
+            try:
+                rows.append({
+                    "ds": r["ds"].strip(),
+                    "threads": int(r["threads"]),
+                    "nkeys": int(r["nkeys"]),
+                    "mix": (int(r["search"]), int(r["insert"]), int(r["remove"])),
+                    # rep 열이 없으면 줄마다 다른 값을 줘서 짝을 짓지 않게 한다
+                    "rep": int(r["rep"]) if r.get("rep") else -lineno,
+                    "tput": int(r["ops"]) / int(r["elapsed_ns"]) * 1e9,
+                })
+            except (ValueError, ZeroDivisionError, TypeError, AttributeError):
+                die("%s line %d: cannot read this row" % (path, lineno))
+    if not rows:
+        die("%s: no measurements in the file" % path)
+    return rows
+
+
+def load_info(csv_path):
+    """run_bench.sh가 CSV 옆에 남긴 .info(측정 환경)를 읽는다. 없으면 빈 dict."""
+    info = {}
+    path = os.path.splitext(csv_path)[0] + ".info"
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep:
+                    info[key] = value
+    return info
+
+
+def env_line(info):
+    """그림 아래에 적을 측정 환경 한 줄."""
+    parts = []
+    if info.get("kernel"):
+        parts.append("kernel " + info["kernel"])
+    if info.get("arch"):
+        parts.append(info["arch"])
+    if info.get("online_cpus"):
+        parts.append(info["online_cpus"] + " online CPUs")
+    if info.get("duration_ms"):
+        parts.append(info["duration_ms"] + " ms per run")
+    if info.get("commit") and info["commit"] != "unknown":
+        parts.append("commit " + info["commit"])
+    if info.get("date"):
+        parts.append("measured " + info["date"].split(" ")[0])
+    return "   |   ".join(parts)
+
+
+def mean_std(values):
+    """평균과 표준편차. 값이 하나뿐이면 표준편차는 None."""
+    n = len(values)
+    m = sum(values) / n
+    if n < 2:
+        return m, None
+    return m, math.sqrt(sum((v - m) ** 2 for v in values) / (n - 1))
+
+
+def series_order(names):
+    """그릴 순서: 정해 둔 구현 순서, 그다음 모르는 이름, dummy는 맨 뒤."""
+    known = [s[0] for s in SERIES]
+    ordered = [n for n in known if n in names]
+    ordered += sorted(n for n in names if n not in known and n != DUMMY)
+    if DUMMY in names:
+        ordered.append(DUMMY)
+    return ordered
+
+
+def make_styles(all_names):
+    """구현 이름 -> (범례 설명, 선과 표식의 모양). 파일 전체에서 한 번만 정한다."""
+    styles = {}
+    for name, label, color, marker in SERIES:
+        styles[name] = (label, dict(color=color, marker=marker, linestyle="-",
+                                    linewidth=2.0, markersize=7.5))
+    styles[DUMMY] = (DUMMY_LABEL, dict(color=INK2, marker="", linestyle=(0, (4, 3)),
+                                       linewidth=1.6, markersize=0))
+    extra = iter(EXTRA_STYLES)
+    for name in sorted(all_names):
+        if name not in styles:
+            color, marker = next(extra, (INK2, "x"))
+            styles[name] = (name, dict(color=color, marker=marker, linestyle="-",
+                                       linewidth=2.0, markersize=7.5))
+    return styles
+
+
+def mix_title(mix):
+    return "search %d / insert %d / remove %d (%%)" % mix
+
+
+def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt,
+         sharey, baseline, dpi):
+    """
+    칸 여러 개짜리 그림 한 장을 그려 저장한다.
+
+    panels: [(칸 제목, [(구현 이름, {스레드 수: (평균, 표준편차 또는 None)})])]
+    threads: 가로축에 놓을 스레드 수 목록
+    """
+    n = len(panels)
+    ncols = 1 if n == 1 else 2
+    nrows = int(math.ceil(n / float(ncols)))
+    xpos = {t: i for i, t in enumerate(threads)}
+
+    # 범례가 몇 줄인지 먼저 알아야 위쪽 여백을 정할 수 있다
+    used = series_order(set(name for _, series in panels for name, points in series
+                            if any(t in points for t in threads)))
+    legend_cols = 3 if ncols == 2 else 1
+    legend_rows = int(math.ceil(len(used) / float(legend_cols)))
+    top_in = 0.84 + 0.26 * legend_rows + 0.52   # 제목, 부제, 범례, 칸 제목
+    bottom_in = 0.85                            # 가로축 이름과 측정 환경
+    width = 5.6 if ncols == 1 else 10.0
+    height = top_in + 3.0 * nrows + 0.1 + bottom_in
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(width, height), squeeze=False,
+                             sharey=sharey)
+    fig.patch.set_facecolor(SURFACE)
+    left = 0.09 if ncols == 2 else 0.16
+    fig.subplots_adjust(left=left, right=0.975, top=1 - top_in / height,
+                        bottom=bottom_in / height, hspace=0.45, wspace=0.17)
+
+    top_value = 0.0
+    for idx in range(nrows * ncols):
+        ax = axes[idx // ncols][idx % ncols]
+        if idx >= n:
+            ax.axis("off")
+            continue
+        panel_title, series = panels[idx]
+        panel_top = 0.0
+        for name, points in series:
+            ts = [t for t in threads if t in points]
+            if not ts:
+                continue
+            xs = [xpos[t] for t in ts]
+            ys = [points[t][0] for t in ts]
+            errs = [points[t][1] or 0.0 for t in ts]
+            has_err = any(points[t][1] is not None for t in ts)
+            style = styles[name][1]
+            ax.errorbar(xs, ys, yerr=errs if has_err else None,
+                        markeredgecolor=SURFACE, markeredgewidth=1.5,
+                        ecolor=style["color"], elinewidth=1.2, capsize=3, capthick=1.2,
+                        solid_capstyle="round", solid_joinstyle="round",
+                        zorder=2 if name == DUMMY else 3, **style)
+            panel_top = max(panel_top, max(y + e for y, e in zip(ys, errs)))
+        top_value = max(top_value, panel_top)
+
+        ax.set_facecolor(SURFACE)
+        ax.set_title(panel_title, loc="left", fontsize=10.5, color=INK, pad=8)
+        ax.set_xlim(-0.35, len(threads) - 1 + 0.35)
+        ax.set_xticks(list(range(len(threads))))
+        ax.set_xticklabels([str(t) for t in threads])
+        if not sharey:
+            ax.set_ylim(0, panel_top * 1.1 if panel_top > 0 else 1)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=3))
+        ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+        ax.grid(axis="y", color=GRID, linewidth=1, linestyle="-")
+        ax.set_axisbelow(True)
+        if baseline is not None:
+            ax.axhline(baseline, color=AXIS, linewidth=1, zorder=1)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.spines["bottom"].set_color(AXIS)
+        ax.tick_params(axis="both", colors=INK2, labelsize=9.5, length=0)
+        # sharey일 때도 칸마다 눈금 숫자를 보이게 한다
+        ax.tick_params(axis="y", labelleft=True)
+        if idx // ncols == nrows - 1 or idx + ncols >= n:
+            ax.set_xlabel("threads", color=INK2, fontsize=10)
+        if idx % ncols == 0:
+            ax.set_ylabel(ylabel, color=INK2, fontsize=10)
+
+    if sharey:
+        axes[0][0].set_ylim(0, top_value * 1.1 if top_value > 0 else 1)
+
+    fig.text(left, 1 - 0.36 / height, title, fontsize=14, fontweight="bold",
+             color=INK, ha="left", va="center")
+    fig.text(left, 1 - 0.66 / height, subtitle, fontsize=10, color=INK2,
+             ha="left", va="center")
+    # matplotlib은 범례를 세로로 채운다. 가로로 읽히도록 순서를 바꿔 넣는다
+    order = [name for i in range(legend_cols) for name in used[i::legend_cols]]
+    handles = [Line2D([], [], markeredgecolor=SURFACE, markeredgewidth=1.5,
+                      **styles[name][1]) for name in order]
+    labels = [styles[name][0] for name in order]
+    legend = fig.legend(handles, labels, loc="upper left", frameon=False,
+                        bbox_to_anchor=(left - 0.012, 1 - 0.84 / height),
+                        ncol=legend_cols, fontsize=9.5,
+                        handlelength=2.6, columnspacing=2.0, borderaxespad=0)
+    for text in legend.get_texts():
+        text.set_color(INK)
+    if footer:
+        fig.text(left, 0.22 / height, footer, fontsize=8.5, color=INK2,
+                 ha="left", va="center")
+
+    fig.savefig(outfile, dpi=dpi, facecolor=SURFACE)
+    plt.close(fig)
+    print("wrote " + outfile)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Draw throughput and speedup charts from a run_bench.sh CSV.")
+    ap.add_argument("csv", help="CSV written by scripts/run_bench.sh")
+    ap.add_argument("-o", "--outdir", help="where to write the files "
+                    "(default: next to the CSV)")
+    ap.add_argument("--with-dummy", action="store_true",
+                    help="also draw dummy in the throughput charts")
+    ap.add_argument("--dpi", type=int, default=150, help="image resolution (default: 150)")
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.csv):
+        die("no such file: " + args.csv)
+    rows = load_rows(args.csv)
+    info = load_info(args.csv)
+    footer = env_line(info)
+    outdir = args.outdir or os.path.dirname(os.path.abspath(args.csv))
+    if not os.path.isdir(outdir):
+        os.makedirs(outdir)
+    stem = os.path.join(outdir, os.path.splitext(os.path.basename(args.csv))[0])
+
+    # runs[nkeys][mix][ds][threads] = {rep: 처리량}
+    runs = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(dict))))
+    for r in rows:
+        runs[r["nkeys"]][r["mix"]][r["ds"]][r["threads"]][r["rep"]] = r["tput"]
+    styles = make_styles(set(r["ds"] for r in rows))
+
+    summary = []
+    for nkeys in sorted(runs):
+        mixes = sorted(runs[nkeys], key=lambda m: (-m[0], -m[1]))
+        threads = sorted(set(t for mix in mixes for ds in runs[nkeys][mix]
+                             for t in runs[nkeys][mix][ds]))
+        base_t = threads[0]
+        tput_panels, speed_panels = [], []
+        max_runs = 1
+        any_std = False
+
+        for mix in mixes:
+            by_ds = runs[nkeys][mix]
+            tput_series, speed_series = [], []
+            for ds in series_order(set(by_ds)):
+                tput_points, speed_points = {}, {}
+                base = by_ds[ds].get(base_t, {})
+                for t in sorted(by_ds[ds]):
+                    reps = by_ds[ds][t]
+                    m, s = mean_std(list(reps.values()))
+                    tput_points[t] = (m, s)
+                    max_runs = max(max_runs, len(reps))
+                    any_std = any_std or s is not None
+
+                    # 같은 rep끼리 나눠서 배수를 구한다. 짝이 없으면 평균끼리 나눈다
+                    speed = None
+                    shared = sorted(set(reps) & set(base))
+                    if shared:
+                        speed = mean_std([reps[k] / base[k] for k in shared])
+                    elif base:
+                        speed = (m / mean_std(list(base.values()))[0], None)
+                    if speed is not None:
+                        speed_points[t] = speed
+                    summary.append([ds, nkeys, mix[0], mix[1], mix[2], t, len(reps),
+                                    "%.0f" % m, "" if s is None else "%.0f" % s,
+                                    "" if speed is None else "%.3f" % speed[0]])
+                if ds != DUMMY or args.with_dummy:
+                    tput_series.append((ds, tput_points))
+                if speed_points:
+                    speed_series.append((ds, speed_points))
+            tput_panels.append((mix_title(mix), tput_series))
+            speed_panels.append((mix_title(mix), speed_series))
+
+        if any_std:
+            how = "mean of up to %d runs, bars = standard deviation" % max_runs
+        else:
+            how = "one run per point (no error bars)"
+        peak = max(p[0] for _, series in tput_panels for _, pts in series
+                   for p in pts.values())
+        if peak >= 1e6:
+            unit, scale = "M ops/s", 1e6
+        else:
+            unit, scale = "K ops/s", 1e3
+
+        draw(stem + "_nkeys%d_throughput.png" % nkeys,
+             "Throughput by thread count, nkeys = {:,}".format(nkeys),
+             how + "   |   higher is better", footer, tput_panels, threads, styles,
+             "throughput (%s)" % unit, lambda v, _pos: "%g" % (v / scale),
+             False, None, args.dpi)
+
+        if base_t != 1:
+            print("note: nkeys=%d has no 1-thread runs, skipping the speedup chart" % nkeys)
+        elif len(threads) < 2:
+            print("note: nkeys=%d has one thread count, skipping the speedup chart" % nkeys)
+        else:
+            draw(stem + "_nkeys%d_speedup.png" % nkeys,
+                 "Scaling: throughput relative to 1 thread, nkeys = {:,}".format(nkeys),
+                 how + "   |   higher is better, 1x = no gain from more threads",
+                 footer, speed_panels, threads, styles,
+                 "speedup vs 1 thread", lambda v, _pos: "%gx" % v,
+                 True, 1.0, args.dpi)
+
+    # 그림의 모든 값을 표로도 남긴다
+    summary_path = stem + "_summary.csv"
+    with open(summary_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["ds", "nkeys", "search", "insert", "remove", "threads", "runs",
+                    "mean_ops_per_sec", "stdev_ops_per_sec", "speedup_vs_1thread"])
+        w.writerows(summary)
+    print("wrote " + summary_path)
+
+
+if __name__ == "__main__":
+    main()
