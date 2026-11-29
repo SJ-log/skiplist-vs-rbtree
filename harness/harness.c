@@ -13,6 +13,10 @@
  * 작업 비율: 탐색 search_pct %, 삽입 insert_pct %, 나머지가 삭제.
  * 기본값은 탐색 100 %.
  *
+ * 워커는 온라인 CPU에 하나씩, 번호가 큰 CPU부터 고정한다. 그래서
+ * nthreads는 온라인 CPU 수를 넘을 수 없다. pin=0이면 고정하지 않는다
+ * (고정 효과를 비교해 볼 때 쓴다).
+ *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
  *          ops,scan_ops,elapsed_ns
@@ -22,6 +26,7 @@
 #include <linux/atomic.h>
 #include <linux/cache.h>
 #include <linux/completion.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/hash.h>
@@ -57,6 +62,10 @@ MODULE_PARM_DESC(search_pct, "percent of operations that search");
 static unsigned int insert_pct;
 module_param(insert_pct, uint, 0444);
 MODULE_PARM_DESC(insert_pct, "percent that insert; the rest remove");
+
+static bool pin = true;
+module_param(pin, bool, 0444);
+MODULE_PARM_DESC(pin, "pin each worker to its own CPU (default: Y)");
 
 /* false sharing을 막는 정렬 (ds_ops.h 참고) */
 struct bench_worker {
@@ -132,8 +141,24 @@ static void __init stop_workers(unsigned int n)
 		wait_for_completion(&workers[i].done);
 }
 
+/*
+ * n번째(0부터) 온라인 CPU의 번호.
+ * 온라인 CPU 번호가 0부터 이어져 있지 않아도 맞는 CPU를 고른다.
+ */
+static unsigned int __init nth_online_cpu(unsigned int n)
+{
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu) {
+		if (!n--)
+			return cpu;
+	}
+	return cpumask_first(cpu_online_mask);
+}
+
 static int __init start_workers(void)
 {
+	unsigned int ncpus = num_online_cpus();
 	unsigned int i;
 
 	for (i = 0; i < nthreads; i++) {
@@ -150,6 +175,13 @@ static int __init start_workers(void)
 			stop_workers(i);
 			return PTR_ERR(task);
 		}
+		/*
+		 * 워커마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다.
+		 * 번호가 큰 CPU부터 쓴다. CPU 0에는 다른 일이 몰리기 쉬워서
+		 * CPU를 전부 쓸 때만 마지막으로 쓴다.
+		 */
+		if (pin)
+			kthread_bind(task, nth_online_cpu(ncpus - 1 - i));
 		wake_up_process(task);
 	}
 	return 0;
@@ -202,6 +234,12 @@ static int __init check_params(void)
 {
 	if (nthreads < 1 || nthreads > BENCH_MAX_THREADS) {
 		pr_err("bench: nthreads must be 1..%d\n", BENCH_MAX_THREADS);
+		return -EINVAL;
+	}
+	/* CPU보다 워커가 많으면 한 CPU를 나눠 쓰게 되어 측정 의미가 없다 */
+	if (nthreads > num_online_cpus()) {
+		pr_err("bench: nthreads=%u exceeds %u online CPUs\n",
+		       nthreads, num_online_cpus());
 		return -EINVAL;
 	}
 	if (nkeys < 1 || nkeys > BENCH_MAX_NKEYS) {
