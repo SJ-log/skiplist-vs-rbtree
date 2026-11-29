@@ -6,8 +6,8 @@
  * "A Simple Optimistic Skiplist Algorithm" (SIROCCO 2007).
  * 설계는 docs/v2-design.md 에 있다.
  *
- * 2단계: init / destroy / search / insert / remove.
- * range 는 다음 PR에서 넣는다. 그때까지는 빈 구현이다.
+ * search 와 range 는 락을 잡지 않는다. insert 와 remove 는 포인터가
+ * 바뀌는 노드만 잠근다.
  *
  * 규칙 (docs/v2-design.md 3장)
  *  - 노드 X의 next[]는 X의 락을 쥔 스레드만 바꾼다.
@@ -411,10 +411,46 @@ static int sl2_remove(u64 key)
 	}
 }
 
-/* 다음 PR에서 구현한다. */
+/*
+ * lo 이상 hi 이하인 키의 개수. 락을 잡지 않는다.
+ *
+ * 0층을 따라가며 "다 연결됐고 지워지지 않은" 노드만 센다. 세는 동안
+ * 다른 스레드가 넣거나 지운 키는 포함될 수도 빠질 수도 있다.
+ * ds_ops.h 가 근사치를 허용한다.
+ */
 static u64 sl2_range(u64 lo, u64 hi)
 {
-	return 0;
+	const struct sl_node *pred, *curr = NULL;
+	const struct sl2_node *node;
+	u64 count = 0;
+	int level;
+
+	if (lo > hi || hi == 0 || lo == SL2_KEY_MAX)
+		return 0;
+
+	if (lo == 0)
+		lo = 1;
+
+	/* lo 바로 앞 노드까지 내려간다. 끝나면 curr 는 0층의 첫 후보다. */
+	pred = &sl2_head->base;
+	for (level = SL_MAX_LEVEL - 1; level >= 0; level--) {
+		curr = READ_ONCE(pred->next[level]);
+
+		while (curr && curr->key < lo) {
+			pred = curr;
+			curr = READ_ONCE(pred->next[level]);
+		}
+	}
+
+	while (curr && curr->key <= hi) {
+		node = to_sl2(curr);
+		if (smp_load_acquire(&node->fully_linked) &&
+		    !READ_ONCE(node->marked))
+			count++;
+		curr = READ_ONCE(curr->next[0]);
+	}
+
+	return count;
 }
 
 /* ---- 4. 만들기와 없애기 ---- */
