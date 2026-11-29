@@ -13,8 +13,8 @@
  * 작업 비율: 탐색 search_pct %, 삽입 insert_pct %, 나머지가 삭제.
  * 기본값은 탐색 100 %.
  *
- * 워커는 온라인 CPU에 하나씩 고정한다. 그래서 nthreads는 온라인 CPU
- * 수를 넘을 수 없다.
+ * 워커는 온라인 CPU에 하나씩, 번호가 큰 CPU부터 고정한다. 그래서
+ * nthreads는 온라인 CPU 수를 넘을 수 없다.
  *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
@@ -153,6 +153,7 @@ static unsigned int __init nth_online_cpu(unsigned int n)
 
 static int __init start_workers(void)
 {
+	unsigned int ncpus = num_online_cpus();
 	unsigned int i;
 
 	for (i = 0; i < nthreads; i++) {
@@ -169,8 +170,12 @@ static int __init start_workers(void)
 			stop_workers(i);
 			return PTR_ERR(task);
 		}
-		/* 워커마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다 */
-		kthread_bind(task, nth_online_cpu(i));
+		/*
+		 * 워커마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다.
+		 * 번호가 큰 CPU부터 쓴다. CPU 0에는 다른 일이 몰리기 쉬워서
+		 * CPU를 전부 쓸 때만 마지막으로 쓴다.
+		 */
+		kthread_bind(task, nth_online_cpu(ncpus - 1 - i));
 		wake_up_process(task);
 	}
 	return 0;
