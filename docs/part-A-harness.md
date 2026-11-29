@@ -8,18 +8,40 @@
 모든 구현을 같은 조건에서 공정하게 재는 **측정 틀(harness)**과 비교 기준인 **rbtree(spinlock·rwlock)**를 만든다.
 다른 사람의 결과가 전부 이 틀을 거친다. 팀 병목 중 ② 측정 틀과 ⑤ PR 확인·통합 쏠림이 A에게 걸려 있다.
 
-## 지금 상태 (2026-11-24 기준)
+## 지금 상태 (2026-11-29 기준)
 
-- `main`에 들어간 것: PR #1 팀 페이지와 규칙, PR #2 커널 5.4에 맞춘 계획 수정, PR #3 1단계(`harness/harness.c`, `ds/dummy.c` → `bench_dummy.ko`), PR #4 문서를 측정 틀에 맞춤
-- **1단계 완료.** 더미 측정값(vCPU 4): 1스레드 2.75억, 2스레드 5.33억(1.93배), 4스레드 10.44억 ops/s(3.79배). 이 곡선이 이 VM에서 가능한 최대 확장이므로 다른 구현의 확장성은 이 값과 비교한다. vCPU를 8개로 늘리면 1·2·4·8로 다시 잰다
-- 워커 구조체는 128바이트로 정렬한다 (`BENCH_CACHE_ALIGN`). Apple Silicon의 캐시 라인이 128바이트라서 `____cacheline_aligned_in_smp`(arm64에서 64바이트)로는 false sharing이 났다 (더미 4스레드 3.16배 → 3.79배)
-- 경과 시간은 3초보다 0.05~0.2초 길게 나온다 (타이머가 올림해서 깨우는 것으로 보인다). 처리량은 반드시 `elapsed_ns`로 나눈다
+- **1~4단계 완료.** 남은 것은 5단계(범위 탐색 스레드)와 6단계(통합)다
+- `main`에 들어간 것
+  - PR #1~#4: 팀 페이지와 규칙, 커널 5.4에 맞춘 계획, 1단계(`bench_dummy.ko`), 문서 맞춤
+  - PR #5 첫 회의 결과, PR #6 `ds_ops`에 `range` 추가
+  - PR #7·#8 (이은찬): 공유 노드 구조 `include/skiplist.h`, 정합성 검사 `sl_validate`, skip v1(`bench_sl1.ko`)과 테스트 모듈
+  - PR #9 2단계(작업 비율), PR #10 3단계(`bench_rb.ko`, `bench_rbw.ko`)
+  - 4단계(CPU 고정)는 이 문서와 같은 PR로 올렸다
+- 팀 상태: B는 v1까지 끝났다. C의 v2와 D의 스크립트·xarray는 아직 올라온 것이 없다 (`feat/s1-v2` 브랜치는 커밋이 없고, 이름이 `sl`이 아니라 `s1`이다). `main`에 `rb`·`rbw`·`sl1`과 비율 파라미터가 있어서 D의 스크립트만 있으면 1차 측정을 돌릴 수 있다
+- 첫 측정값 (vCPU 4, nkeys=100000, 3초, **한 번씩, CPU 고정 전**이라 참고용. 단위는 만 ops/s, 칸은 스레드 1 / 2 / 4)
+
+  | 탐색·삽입·삭제 | sl1 | rb | rbw |
+  |---|---|---|---|
+  | 100·0·0 | 549 / 322 / 294 | 706 / 436 / 415 | 728 / 1245 / 1077 |
+  | 90·5·5 | 357 / 262 / 252 | 546 / 365 / 372 | 620 / 832 / 588 |
+  | 50·25·25 | 309 / 226 / 207 | 528 / 397 / 327 | 530 / 448 / 344 |
+  | 0·50·50 | 278 / 220 / 182 | 491 / 369 / 279 | 487 / 376 / 288 |
+
+  - 전역 락 구현(`sl1`, `rb`)은 스레드를 늘리면 느려진다. `rbw`는 탐색만 할 때 2스레드까지 오르고, 쓰기가 25% 이상 섞이면 `rb`와 차이가 없다
+  - rbtree가 모든 조건에서 v1보다 빠르다. v2는 단일 스레드 속도가 아니라 확장성으로 이겨야 한다
+- 더미 기준선은 다시 재야 한다. 2단계부터 연산마다 난수를 두 번 뽑고 연산 종류를 골라서 측정 틀 자체 비용이 늘었다 (더미 4스레드 50·25·25에서 2.89억 ops/s, 연산당 13.9ns. 1단계 값 10.44억과는 비교할 수 없다). v1 연산 시간(1스레드 323ns)의 4% 정도이고 모든 구현에 똑같이 붙는다
+- 워커 구조체는 128바이트로 정렬한다 (`BENCH_CACHE_ALIGN`). Apple Silicon의 캐시 라인이 128바이트라서 `____cacheline_aligned_in_smp`(arm64에서 64바이트)로는 false sharing이 났다 (1단계 더미 4스레드 3.16배 → 3.79배)
+- 경과 시간은 3초보다 길게 나온다 (지금까지 3.006~3.262초. 타이머가 올림해서 깨우는 것으로 보인다). 처리량은 반드시 `elapsed_ns`로 나눈다
 - **첫 회의를 했다 (2026-11-24).** ds_ops 규칙과 RESULT 형식은 제안대로, xarray 확정, 스레드 1·2·4·8, 최종 측정은 내 VM. 팀원 VM은 커널 5.15.0이고 코어는 8개까지 늘릴 수 있다
-- 아직 안 정한 것: 범위 탐색의 쓰기 스레드 수(문서에는 1·2·4로 적었다), 가설 성립 기준(v2가 xarray를 앞서야 하는지, v2만 계속 오르면 되는지), 주 1회 점검 시간
-- 아직 안 한 PM 일: 협업자 초대, `main` 보호 규칙
-- 다음 할 일: `feat/ds-ops` PR을 VM에서 빌드해 보고 merge → vCPU를 8개로 늘려 더미 기준선을 다시 잰다 → 2단계(작업 비율)
-- 팀원 VM(커널 5.15)에서 `bench_dummy`가 빌드되고 도는지 확인을 부탁해 둔다
-- `tests/`, `scripts/`는 아직 없다
+- 아직 안 정한 것
+  - 범위 탐색의 쓰기 스레드 수(문서에는 1·2·4로 적었다), 주 1회 점검 시간
+  - 가설 성립 기준(v2가 xarray를 앞서야 하는지, v2만 계속 오르면 되는지). 4스레드에서 넘어야 할 값은 위 표의 `rbw` 탐색 전용 1077, 쓰기 위주 279~344다
+  - 삭제한 노드의 해제 방식. v1은 `destroy`까지 모아 두고 rbtree는 바로 `kfree`한다. v2는 락 없이 읽는 스레드가 있어서 모아 둘 수밖에 없다. rbtree도 모으게 맞출지 정한다
+  - skip list 높이 생성. v2도 v1의 `sl_random_height()`와 같은 방식을 써야 삽입 비용이 같아진다
+- 아직 안 한 PM 일: `main` 보호 규칙, 협업자 초대 확인 (이은찬은 PR을 올렸으니 되어 있다. 나머지는 확인한다)
+- PR #9·#10은 VM에서 빌드와 실행은 확인했지만 빌드 경고 수(`grep -ciE "warning|error" /tmp/build.log`)는 확인하지 못했다
+- 다음 할 일: vCPU를 8개로 늘려 `dummy`·`rb`·`rbw`·`sl1`을 1·2·4·8로 다시 잰다 → 5단계 → 6단계
+- `scripts/`는 아직 없다
 
 ## 내 VM 정보 (2026-11-23 확인)
 
@@ -53,7 +75,7 @@
   6. RESULT 형식은 아래 그대로. 최종 측정은 내 VM
   7. maple tree 대신 xarray. 팀원 VM의 커널은 5.15.0
   8. 스레드 수 1·2·4·8. 범위 탐색의 쓰기 스레드는 아직 안 정했다 (문서에는 1·2·4)
-- [ ] 회의 결과를 `include/ds_ops.h`에 반영하는 PR (`range` 추가, 반환값 주석) — `feat/ds-ops` 브랜치로 올렸다
+- [x] 회의 결과를 `include/ds_ops.h`에 반영하는 PR (`range` 추가, 반환값 주석) — PR #6
 - [ ] GitHub: 협업자 초대, `main` 보호 규칙 (Settings → Branches: PR 필수, 승인 1명)
   - `.github/CODEOWNERS`가 모든 PR의 리뷰 요청을 나에게 보낸다
   - "Do not allow bypassing the above settings"는 켜지 않는다. 꺼 두면 저장소 관리자인 내 PR은 승인 없이 merge할 수 있다
@@ -73,26 +95,29 @@
 - 끝나면 **종주원(D)에게 알린다** — D가 스크립트를 이 더미로 연결해 본다
 - 완료: `sudo insmod bench_dummy.ko nthreads=4` 후 `dmesg`에 RESULT가 한 줄 찍힌다
 
-### 2단계 — 작업 비율
+### 2단계 — 작업 비율 — 완료 (PR #9)
 
-- 파라미터 `search_pct`, `insert_pct` (삭제 = 100 − 둘의 합). 합이 100을 넘으면 `-EINVAL`
-- 키: 스레드별 `struct rnd_state` + `prandom_u32_state()`, 키 = `1 + r % (2 × nkeys)`
-- 미리 채우기: 무작위 키로 `nkeys`개가 실제로 들어갈 때까지 넣는다 (`-EEXIST`면 다시)
-- 삽입과 삭제 비율이 같으므로 원소 수는 대략 `nkeys`로 유지된다
+- 파라미터 `search_pct`, `insert_pct` (삭제 = 100 − 둘의 합). 합이 100을 넘으면 `-EINVAL`. 기본값은 탐색 100%
+- 키: 스레드별 `struct rnd_state` + `prandom_u32_state()`, 키 = `1 + r % (2 × nkeys)`. 연산 종류는 난수를 한 번 더 뽑아 `% 100`으로 고른다
+- 미리 채우기: 무작위 키로 `nkeys`개가 실제로 들어갈 때까지 넣는다 (`-EEXIST`면 다시). 씨앗이 고정이라 모든 구현이 같은 키 집합으로 시작한다. 구현이 고장 나도 `insmod`가 멈추지 않게 시도 횟수에 상한을 뒀다
+- 삽입과 삭제 비율이 같으므로 원소 수는 대략 `nkeys`로 유지된다 (VM에서 99,420~100,491로 확인)
+- 워커가 성공한 삽입·삭제와 규칙에 없는 반환값을 세고, 끝나면 확인용 줄로 찍는다 (아래 "RESULT 형식" 참고)
 
-### 3단계 — rbtree (`ds/rbtree_lock.c`, `ds/rbtree_rw.c`)
+### 3단계 — rbtree (`ds/rbtree_lock.c`, `ds/rbtree_rw.c`) — 완료 (PR #10)
 
-- spinlock 버전 → `bench_rb.ko`
-- rwlock 버전 → `bench_rbw.ko`. 같은 소스를 두 번 쓰려면 `ds/rbtree_rw.c`에 `#define RB_RWLOCK` 후 `#include "rbtree_lock.c"` (오브젝트 이름이 달라야 해서)
+- spinlock 버전 → `bench_rb.ko`, RESULT의 이름은 `rb`
+- rwlock 버전 → `bench_rbw.ko`, 이름은 `rbw`. 같은 소스를 두 번 쓰려면 `ds/rbtree_rw.c`에 `#define RB_RWLOCK` 후 `#include "rbtree_lock.c"` (오브젝트 이름이 달라야 해서)
+- 커널의 `rb_` 이름과 겹치지 않게 내부 이름은 `rbt_`로 시작한다
 - 노드 할당은 락 밖에서. 중복이면 락을 푼 뒤 `kfree`
 - 삭제는 락 안에서 `rb_erase`, `kfree`는 락을 푼 뒤. 전역 락이라 락 밖에서 이 노드를 보는 스레드가 없어서 바로 해제해도 된다
 - `range`: lower bound를 찾고 `rb_next`로 `hi`까지 센다 (spin은 락, rw는 읽기 락 안에서)
 - `destroy`: `rbtree_postorder_for_each_entry_safe`로 전부 `kfree`
 
-### 4단계 — 스레드 1~8, CPU 고정, false sharing
+### 4단계 — 스레드 1~8, CPU 고정, false sharing — 완료 (2026-11-29, PR #10 다음 PR)
 
-- `nthreads > num_online_cpus()`면 거부한다 (측정 의미가 없어진다)
-- 워커 i는 CPU `i % num_online_cpus()`에 고정
+- `nthreads > num_online_cpus()`면 거부한다 (측정 의미가 없어진다). vCPU가 4개인 동안은 `nthreads=8`이 거부된다
+- 워커 i는 i번째 온라인 CPU에 고정한다 (`kthread_bind`, 깨우기 전). 온라인 CPU 번호가 이어져 있지 않아도 맞는 CPU를 고른다
+- 고정됐는지는 측정 중에 `ps -eo pid,psr,comm | grep bench/`로 본다 (`psr`이 워커 번호와 같아야 한다)
 - 워커 구조체는 128바이트로 정렬한다 (`BENCH_CACHE_ALIGN`, 1단계에서 반영함). `____cacheline_aligned_in_smp`는 64바이트라 부족하다
 - 1024연산마다 락 밖에서 `cond_resched()`
 
@@ -116,6 +141,15 @@ RESULT,ds,threads,nkeys,search,insert,remove,scan_len,ops,scan_ops,elapsed_ns
 
 - 측정 틀이 실제로 출력하는 형식이고, 팀 페이지에도 같은 형식으로 적었다
 - 처리량 = `ops / elapsed_ns × 1e9`, 평균 지연 ≈ `elapsed_ns × threads / ops`
+- RESULT 다음에 확인용 줄이 하나 더 찍힌다 (2단계부터). `grep RESULT`에는 걸리지 않는다
+
+  ```
+  bench: <ds>: insert_ok=... remove_ok=... errors=... size=...
+  ```
+
+  - `errors`: `ds_ops` 규칙에 없는 반환값 개수. 0이 아니면 그 측정은 버린다 (예: 메모리 부족으로 `-ENOMEM`)
+  - `size`: 끝났을 때 들어 있어야 할 원소 수 (`nkeys + insert_ok − remove_ok`). 6단계에서 `sl_validate`의 기대 개수로 쓴다
+  - 더미는 삽입·삭제가 항상 성공하므로 더미의 `size`는 의미가 없다
 
 ## 설계 메모
 
@@ -172,6 +206,7 @@ spin_unlock(&lock);
 - [ ] `kthread_bind`는 `wake_up_process` 전에
 - [ ] 실험 전 VM 스냅샷, 다른 터미널에 `dmesg -w`, `insmod` 전에 `sync`
 - [ ] 작은 `nkeys`부터 단계적으로 늘린다
+- [ ] VM에서 브랜치를 받을 때 `git checkout feat/harness`는 예전 로컬 브랜치로 갈 수 있다. `git fetch origin` 뒤 `git checkout --detach origin/feat/harness`로 받고 `git log -1 --oneline`으로 커밋을 확인한다 (2단계 때 예전 코드를 빌드한 적이 있다)
 
 ## 발표 파트 (1분)
 
