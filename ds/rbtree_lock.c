@@ -8,6 +8,10 @@
  *
  * 삭제한 노드는 락을 푼 뒤 바로 kfree한다. 모든 접근이 전역 락 안에서
  * 일어나서, 락 밖에서 이 노드를 보고 있는 스레드가 없기 때문이다.
+ *
+ * RBT_DEFER_FREE를 정의하면 지운 노드를 destroy까지 모아 둔다
+ * (bench_rbd, ds/rbtree_defer.c). skip list와 해제 방식을 맞췄을 때
+ * 처리량이 얼마나 달라지는지 보는 비교 실험용이다.
  */
 #include <linux/errno.h>
 #include <linux/rbtree.h>
@@ -20,22 +24,36 @@
 
 #define RBT_RESCHED_MASK	1023
 
+#ifdef RBT_DEFER_FREE
+#define RBT_DEFER		1
+#define RBT_SUFFIX		"d"
+#else
+#define RBT_DEFER		0
+#define RBT_SUFFIX		""
+#endif
+
 struct rbt_key {
-	struct rb_node node;
+	union {
+		struct rb_node node;
+		/* 트리에서 뺀 뒤에만 쓴다 (RBT_DEFER_FREE) */
+		struct rbt_key *retired_next;
+	};
 	u64 key;
 };
 
 static struct rb_root rbt_root = RB_ROOT;
+/* 지운 뒤 해제를 미룬 노드. 쓰기 락 안에서만 건드린다 */
+static struct rbt_key *rbt_retired;
 
 #ifdef RB_RWLOCK
-#define RBT_NAME		"rbw"
+#define RBT_NAME		"rbw" RBT_SUFFIX
 static DEFINE_RWLOCK(rbt_lock);
 #define rbt_read_lock()		read_lock(&rbt_lock)
 #define rbt_read_unlock()	read_unlock(&rbt_lock)
 #define rbt_write_lock()	write_lock(&rbt_lock)
 #define rbt_write_unlock()	write_unlock(&rbt_lock)
 #else
-#define RBT_NAME		"rb"
+#define RBT_NAME		"rb" RBT_SUFFIX
 static DEFINE_SPINLOCK(rbt_lock);
 #define rbt_read_lock()		spin_lock(&rbt_lock)
 #define rbt_read_unlock()	spin_unlock(&rbt_lock)
@@ -64,6 +82,7 @@ static struct rbt_key *rbt_find_locked(u64 key)
 static int rbt_init(void)
 {
 	rbt_root = RB_ROOT;
+	rbt_retired = NULL;
 	return 0;
 }
 
@@ -116,13 +135,19 @@ static int rbt_remove(u64 key)
 
 	rbt_write_lock();
 	e = rbt_find_locked(key);
-	if (e)
+	if (e) {
 		rb_erase(&e->node, &rbt_root);
+		if (RBT_DEFER) {
+			e->retired_next = rbt_retired;
+			rbt_retired = e;
+		}
+	}
 	rbt_write_unlock();
 
 	if (!e)
 		return -ENOENT;
-	kfree(e);
+	if (!RBT_DEFER)
+		kfree(e);
 	return 0;
 }
 
@@ -166,6 +191,15 @@ static void rbt_destroy(void)
 			cond_resched();
 	}
 	rbt_root = RB_ROOT;
+
+	/* 해제를 미룬 노드. 기본 빌드에서는 비어 있다 */
+	while (rbt_retired) {
+		e = rbt_retired;
+		rbt_retired = e->retired_next;
+		kfree(e);
+		if (!(++freed & RBT_RESCHED_MASK))
+			cond_resched();
+	}
 }
 
 struct ds_ops bench_ds = {
