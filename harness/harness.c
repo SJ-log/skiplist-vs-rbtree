@@ -14,7 +14,8 @@
  * 기본값은 탐색 100 %.
  *
  * 워커는 온라인 CPU에 하나씩, 번호가 큰 CPU부터 고정한다. 그래서
- * nthreads는 온라인 CPU 수를 넘을 수 없다.
+ * nthreads는 온라인 CPU 수를 넘을 수 없다. pin=0이면 고정하지 않는다
+ * (고정 효과를 비교해 볼 때 쓴다).
  *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
@@ -61,6 +62,10 @@ MODULE_PARM_DESC(search_pct, "percent of operations that search");
 static unsigned int insert_pct;
 module_param(insert_pct, uint, 0444);
 MODULE_PARM_DESC(insert_pct, "percent that insert; the rest remove");
+
+static bool pin = true;
+module_param(pin, bool, 0444);
+MODULE_PARM_DESC(pin, "pin each worker to its own CPU (default: Y)");
 
 /* false sharing을 막는 정렬 (ds_ops.h 참고) */
 struct bench_worker {
@@ -175,7 +180,8 @@ static int __init start_workers(void)
 		 * 번호가 큰 CPU부터 쓴다. CPU 0에는 다른 일이 몰리기 쉬워서
 		 * CPU를 전부 쓸 때만 마지막으로 쓴다.
 		 */
-		kthread_bind(task, nth_online_cpu(ncpus - 1 - i));
+		if (pin)
+			kthread_bind(task, nth_online_cpu(ncpus - 1 - i));
 		wake_up_process(task);
 	}
 	return 0;
