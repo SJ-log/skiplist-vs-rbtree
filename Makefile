@@ -47,3 +47,15 @@ ifeq ($(SL_V1_CONCURRENT_TEST),1)
 obj-m += test_sl1_concurrent.o
 test_sl1_concurrent-objs := tests/skiplist_v1_concurrent_test.o tests/skiplist_validate.o
 endif
+
+# Build V2 operation tests with: make SL_V2_TEST=1
+ifeq ($(SL_V2_TEST),1)
+obj-m += test_sl2.o
+test_sl2-objs := tests/skiplist_v2_test.o tests/skiplist_validate.o
+endif
+
+# Build concurrent V2 tests with: make SL_V2_CONCURRENT_TEST=1
+ifeq ($(SL_V2_CONCURRENT_TEST),1)
+obj-m += test_sl2_concurrent.o
+test_sl2_concurrent-objs := tests/skiplist_v2_concurrent_test.o tests/skiplist_validate.o
+endif
