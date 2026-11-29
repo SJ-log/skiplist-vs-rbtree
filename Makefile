@@ -5,8 +5,11 @@ obj-m += bench_dummy.o
 bench_dummy-objs := harness/harness.o ds/dummy.o
 
 
-# obj-m += bench_rb.o
-# bench_rb-objs := harness/harness.o ds/rbtree_lock.o
+obj-m += bench_rb.o
+bench_rb-objs := harness/harness.o ds/rbtree_lock.o
+
+obj-m += bench_rbw.o
+bench_rbw-objs := harness/harness.o ds/rbtree_rw.o
 
 obj-m += bench_sl1.o
 bench_sl1-objs := harness/harness.o ds/skiplist_v1.o
