@@ -6,20 +6,30 @@
  * "A Simple Optimistic Skiplist Algorithm" (SIROCCO 2007).
  * 설계는 docs/v2-design.md 에 있다.
  *
- * 1단계: init / destroy / search / insert.
- * remove 와 range 는 다음 PR에서 넣는다. 그때까지는 빈 구현이다.
+ * 2단계: init / destroy / search / insert / remove.
+ * range 는 다음 PR에서 넣는다. 그때까지는 빈 구현이다.
  *
  * 규칙 (docs/v2-design.md 3장)
  *  - 노드 X의 next[]는 X의 락을 쥔 스레드만 바꾼다.
  *  - marked 는 그 노드의 락을 쥐고 false -> true 로 한 번만 바뀐다.
  *  - fully_linked 는 false -> true 로 한 번만 바뀐다.
  *  - key 와 height 는 노드를 공개한 뒤로 바뀌지 않는다.
+ *  - 지운 노드의 next[]는 건드리지 않는다. 그 위에 서 있던 탐색이
+ *    계속 앞으로 갈 수 있어야 한다.
+ *  - 지운 노드는 destroy 전까지 kfree 하지 않는다.
  *  - 락은 아래층부터 잡는다. 키가 큰 노드부터 잡는 것과 같다.
+ *    remove 는 지울 노드를 가장 먼저 잡는다.
+ *
+ * -DSL2_DEBUG 로 빌드하면 destroy 가 남은 노드와 지운 노드의 개수를
+ * 한 줄로 남긴다. 측정 틀의 size, remove_ok 와 맞춰 본다.
  */
 #include <linux/compiler.h>
+#include <linux/cpumask.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/overflow.h>
+#include <linux/percpu.h>
+#include <linux/printk.h>
 #include <linux/processor.h>
 #include <linux/random.h>
 #include <linux/sched.h>
@@ -31,6 +41,13 @@
 #include "skiplist.h"
 
 #define SL2_KEY_MAX	(~(u64)0)
+
+/* 확인용 출력. 측정 빌드에서는 아무것도 남기지 않는다. */
+#ifdef SL2_DEBUG
+#define sl2_dbg(fmt, ...)	pr_info(fmt, ##__VA_ARGS__)
+#else
+#define sl2_dbg(fmt, ...)	no_printk(fmt, ##__VA_ARGS__)
+#endif
 
 /* ---- 1. 노드 ---- */
 
@@ -46,12 +63,29 @@ struct sl2_node {
 	spinlock_t lock;	/* 이 노드의 next[]와 marked 를 지킨다 */
 	bool marked;		/* 논리적으로 삭제됨 */
 	bool fully_linked;	/* 모든 층에 연결 완료 */
+	struct sl2_node *gc_next;	/* 지연 해제 목록. next[]와 따로 둔다 */
 	struct sl_node base;	/* key, height, next[]. 반드시 마지막 멤버 */
 };
 
 #define to_sl2(n)	container_of(n, struct sl2_node, base)
 
 static struct sl2_node *sl2_head;
+
+/*
+ * 지운 노드를 destroy 까지 모아 두는 목록. CPU마다 하나씩 둔다.
+ * 전역 목록 하나에 락을 걸면 모든 remove 가 거기서 줄을 선다.
+ */
+static DEFINE_PER_CPU(struct sl2_node *, sl2_gc_head);
+
+/*
+ * 스핀락을 쥔 상태에서만 부른다. 선점이 꺼져 있어 도중에 다른 CPU로
+ * 옮겨 가지 않으므로 락도 원자 연산도 필요 없다.
+ */
+static void sl2_gc_push(struct sl2_node *node)
+{
+	node->gc_next = __this_cpu_read(sl2_gc_head);
+	__this_cpu_write(sl2_gc_head, node);
+}
 
 /* 잠들 수 있다. 스핀락을 잡기 전에 부른다. */
 static struct sl2_node *sl2_alloc_node(u64 key, unsigned int height)
@@ -157,6 +191,36 @@ static bool sl2_lock_preds_for_insert(struct sl_node **preds,
 		valid = !pred->marked &&
 			(!succ || !READ_ONCE(to_sl2(succ)->marked)) &&
 			pred->base.next[level] == succ;
+	}
+
+	return valid;
+}
+
+/*
+ * remove 용. victim 은 이미 잠겨 있고 marked 다.
+ * 각 층에서 앞 노드가 아직 victim 을 가리키는지 검증한다.
+ */
+static bool sl2_lock_preds_for_remove(struct sl_node **preds,
+				      const struct sl2_node *victim, int top,
+				      int *highest_locked)
+{
+	struct sl2_node *pred, *prev = NULL;
+	bool valid = true;
+	int level;
+
+	*highest_locked = -1;
+
+	for (level = 0; valid && level <= top; level++) {
+		pred = to_sl2(preds[level]);
+
+		if (pred != prev) {
+			spin_lock(&pred->lock);
+			*highest_locked = level;
+			prev = pred;
+		}
+
+		valid = !pred->marked &&
+			pred->base.next[level] == &victim->base;
 	}
 
 	return valid;
@@ -272,13 +336,79 @@ static int sl2_insert(u64 key)
 	}
 }
 
-/* 다음 PR에서 구현한다. 지금은 아무것도 지우지 않는다. */
+/*
+ * 두 단계로 지운다.
+ *  1. victim 을 잠그고 marked 를 켠다 (논리 삭제). 이 순간부터 "없는 키"다.
+ *  2. 앞 노드를 잠그고 검증한 뒤 포인터를 뗀다 (물리 삭제).
+ *
+ * 2에서 검증이 실패하면 앞 노드 락만 풀고 다시 찾는다. victim 락과
+ * marked 는 그대로 둔다. 표시한 스레드만 그 노드를 뗄 수 있다.
+ */
 static int sl2_remove(u64 key)
 {
+	struct sl_node *preds[SL_MAX_LEVEL];
+	struct sl_node *succs[SL_MAX_LEVEL];
+	struct sl2_node *victim = NULL;
+	bool is_marked = false;
+	int top = -1;
+	int found, highest_locked, level;
+
 	if (!key || key == SL2_KEY_MAX)
 		return -EINVAL;
 
-	return -ENOENT;
+	for (;;) {
+		found = sl2_find(key, preds, succs);
+
+		if (!is_marked) {
+			if (found < 0)
+				return -ENOENT;
+
+			victim = to_sl2(succs[found]);
+
+			/*
+			 * 다 연결됐고, 맨 위층에서 찾았고, 아직 안 지워진
+			 * 노드만 지운다. 넣는 중인 노드는 아래층부터 연결되므로
+			 * 낮은 층에서만 보일 수 있다.
+			 */
+			if (!smp_load_acquire(&victim->fully_linked) ||
+			    (int)victim->base.height - 1 != found ||
+			    READ_ONCE(victim->marked))
+				return -ENOENT;
+
+			top = found;
+			spin_lock(&victim->lock);
+
+			/* 락을 잡는 사이에 다른 스레드가 먼저 지웠을 수 있다. */
+			if (victim->marked) {
+				spin_unlock(&victim->lock);
+				return -ENOENT;
+			}
+
+			WRITE_ONCE(victim->marked, true);
+			is_marked = true;
+		}
+
+		if (!sl2_lock_preds_for_remove(preds, victim, top,
+					       &highest_locked)) {
+			sl2_unlock_preds(preds, highest_locked);
+			cpu_relax();
+			continue;
+		}
+
+		/*
+		 * 위층부터 뗀다. 0층에서 마지막에 떨어지므로 다 떼어질
+		 * 때까지 find 가 이 노드를 본다. victim 의 next[]는 그대로 둔다.
+		 */
+		for (level = top; level >= 0; level--)
+			WRITE_ONCE(preds[level]->next[level],
+				   victim->base.next[level]);
+
+		sl2_gc_push(victim);
+
+		spin_unlock(&victim->lock);
+		sl2_unlock_preds(preds, highest_locked);
+		return 0;
+	}
 }
 
 /* 다음 PR에서 구현한다. */
@@ -306,7 +436,10 @@ static int sl2_init(void)
 static void sl2_destroy(void)
 {
 	struct sl_node *node, *next;
+	struct sl2_node *gc, *gc_next;
 	unsigned int batch = 0;
+	u64 live = 0, retired = 0;
+	int cpu;
 
 	if (!sl2_head)
 		return;
@@ -316,6 +449,7 @@ static void sl2_destroy(void)
 		next = node->next[0];
 		kfree(to_sl2(node));
 		node = next;
+		live++;
 
 		if (++batch == 1024) {
 			cond_resched();
@@ -323,8 +457,28 @@ static void sl2_destroy(void)
 		}
 	}
 
+	/* 지운 노드는 워커가 모두 끝난 지금에야 해제한다. */
+	for_each_possible_cpu(cpu) {
+		gc = per_cpu(sl2_gc_head, cpu);
+		per_cpu(sl2_gc_head, cpu) = NULL;
+
+		while (gc) {
+			gc_next = gc->gc_next;
+			kfree(gc);
+			gc = gc_next;
+			retired++;
+
+			if (++batch == 1024) {
+				cond_resched();
+				batch = 0;
+			}
+		}
+	}
+
 	kfree(sl2_head);
 	sl2_head = NULL;
+
+	sl2_dbg("sl2: destroy: live=%llu retired=%llu\n", live, retired);
 }
 
 struct ds_ops bench_ds = {
