@@ -22,6 +22,9 @@
  *
  * -DSL2_DEBUG 로 빌드하면 destroy 가 남은 노드와 지운 노드의 개수를
  * 한 줄로 남긴다. 측정 틀의 size, remove_ok 와 맞춰 본다.
+ *
+ * -DSL2_STATS 로 빌드하면 재시도와 대기 횟수를 세고 destroy 가 STAT 한 줄로
+ * 남긴다. 세는 것 자체가 비용이므로 처리량을 재는 빌드에서는 켜지 않는다.
  */
 #include <linux/compiler.h>
 #include <linux/cpumask.h>
@@ -35,6 +38,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <asm/barrier.h>
 
 #include "ds_ops.h"
@@ -47,6 +51,56 @@
 #define sl2_dbg(fmt, ...)	pr_info(fmt, ##__VA_ARGS__)
 #else
 #define sl2_dbg(fmt, ...)	no_printk(fmt, ##__VA_ARGS__)
+#endif
+
+/*
+ * 분석용 카운터. CPU마다 따로 둬서 스레드끼리 같은 캐시 라인을 건드리지
+ * 않게 한다. 옵션을 끄면 코드가 남지 않는다.
+ *
+ *  insert_retry       insert 가 앞 노드를 잠근 뒤 검증에 실패해 다시 찾은 횟수
+ *  remove_retry       remove 가 앞 노드를 잠근 뒤 검증에 실패해 다시 찾은 횟수
+ *  insert_wait_link   같은 키를 다른 스레드가 넣는 중이라 기다린 횟수
+ *                     (기다린 뒤 -EEXIST 로 끝난다. 다시 찾지는 않는다)
+ *  insert_wait_unlink 같은 키가 지워지는 중이라 다시 찾은 횟수
+ *
+ * 앞의 둘은 "검증 실패", 뒤의 둘은 "같은 키를 두고 기다림"이다.
+ */
+#ifdef SL2_STATS
+struct sl2_stats {
+	u64 insert_retry;
+	u64 remove_retry;
+	u64 insert_wait_link;
+	u64 insert_wait_unlink;
+};
+
+static DEFINE_PER_CPU(struct sl2_stats, sl2_stats);
+
+/* 스핀락 밖에서도 부른다. this_cpu_inc()는 선점돼도 안전하다. */
+#define sl2_stat_inc(field)	this_cpu_inc(sl2_stats.field)
+
+/* 워커가 모두 끝난 뒤 destroy 에서만 부른다. 합계를 남기고 0으로 되돌린다. */
+static void sl2_stats_report(void)
+{
+	struct sl2_stats sum = {};
+	struct sl2_stats *st;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		st = per_cpu_ptr(&sl2_stats, cpu);
+		sum.insert_retry += st->insert_retry;
+		sum.remove_retry += st->remove_retry;
+		sum.insert_wait_link += st->insert_wait_link;
+		sum.insert_wait_unlink += st->insert_wait_unlink;
+		memset(st, 0, sizeof(*st));
+	}
+
+	pr_info("STAT,sl2,insert_retry=%llu,remove_retry=%llu,insert_wait_link=%llu,insert_wait_unlink=%llu\n",
+		sum.insert_retry, sum.remove_retry,
+		sum.insert_wait_link, sum.insert_wait_unlink);
+}
+#else
+#define sl2_stat_inc(field)	do { } while (0)
+static inline void sl2_stats_report(void) { }
 #endif
 
 /* ---- 1. 노드 ---- */
@@ -299,13 +353,17 @@ static int sl2_insert(u64 key)
 				 * 다른 스레드가 넣는 중일 수 있다. 그 스레드는
 				 * 스핀락을 쥐고 있어 곧 끝난다.
 				 */
-				while (!smp_load_acquire(&other->fully_linked))
-					cpu_relax();
+				if (!smp_load_acquire(&other->fully_linked)) {
+					sl2_stat_inc(insert_wait_link);
+					while (!smp_load_acquire(&other->fully_linked))
+						cpu_relax();
+				}
 				kfree(node);
 				return -EEXIST;
 			}
 
 			/* 지워지는 중이다. 다 떼어질 때까지 다시 찾는다. */
+			sl2_stat_inc(insert_wait_unlink);
 			cpu_relax();
 			continue;
 		}
@@ -313,6 +371,7 @@ static int sl2_insert(u64 key)
 		if (!sl2_lock_preds_for_insert(preds, succs, top,
 					       &highest_locked)) {
 			sl2_unlock_preds(preds, highest_locked);
+			sl2_stat_inc(insert_retry);
 			continue;
 		}
 
@@ -391,6 +450,7 @@ static int sl2_remove(u64 key)
 		if (!sl2_lock_preds_for_remove(preds, victim, top,
 					       &highest_locked)) {
 			sl2_unlock_preds(preds, highest_locked);
+			sl2_stat_inc(remove_retry);
 			cpu_relax();
 			continue;
 		}
@@ -515,6 +575,7 @@ static void sl2_destroy(void)
 	sl2_head = NULL;
 
 	sl2_dbg("sl2: destroy: live=%llu retired=%llu\n", live, retired);
+	sl2_stats_report();
 }
 
 struct ds_ops bench_ds = {
