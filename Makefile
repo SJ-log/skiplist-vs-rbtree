@@ -17,6 +17,9 @@ bench_sl1-objs := harness/harness.o ds/skiplist_v1.o
 obj-m += bench_sl2.o
 bench_sl2-objs := harness/harness.o ds/skiplist_v2.o
 
+obj-m += bench_xa.o
+bench_xa-objs := harness/harness.o ds/xarray.o
+
 # obj-m += bench_rcu.o
 # bench_rcu-objs := harness/harness.o ds/skiplist_rcu.o
 
