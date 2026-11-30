@@ -30,6 +30,12 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
+# Build the rbtree variant that defers frees (comparison only) with: make RBT_DEFER=1
+ifeq ($(RBT_DEFER),1)
+obj-m += bench_rbd.o
+bench_rbd-objs := harness/harness.o ds/rbtree_defer.o
+endif
+
 # Build validator tests with: make SL_VALIDATE_TEST=1
 ifeq ($(SL_VALIDATE_TEST),1)
 obj-m += test_sl_validate.o
