@@ -13,13 +13,18 @@
  * 작업 비율: 탐색 search_pct %, 삽입 insert_pct %, 나머지가 삭제.
  * 기본값은 탐색 100 %.
  *
- * 워커는 온라인 CPU에 하나씩, 번호가 큰 CPU부터 고정한다. 그래서
- * nthreads는 온라인 CPU 수를 넘을 수 없다. pin=0이면 고정하지 않는다
- * (고정 효과를 비교해 볼 때 쓴다).
+ * 범위 탐색: scan_threads=1이면 워커와 별도로 스캔 스레드 하나가
+ * 무작위 위치에서 키 scan_len개 구간을 range()로 세기를 반복한다.
+ * 스캔 스레드는 nthreads에 들어가지 않고, 횟수는 scan_ops에 따로 센다.
+ *
+ * 스레드는 온라인 CPU에 하나씩, 번호가 큰 CPU부터 고정한다. 그래서
+ * nthreads + scan_threads는 온라인 CPU 수를 넘을 수 없다. pin=0이면
+ * 고정하지 않는다 (고정 효과를 비교해 볼 때 쓴다).
  *
  * 출력 형식:
  *   RESULT,ds,threads,nkeys,search,insert,remove,scan_len,
  *          ops,scan_ops,elapsed_ns
+ * 스캔 스레드가 없으면 scan_len과 scan_ops는 0이다.
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -63,26 +68,45 @@ static unsigned int insert_pct;
 module_param(insert_pct, uint, 0444);
 MODULE_PARM_DESC(insert_pct, "percent that insert; the rest remove");
 
+static unsigned int scan_threads;
+module_param(scan_threads, uint, 0444);
+MODULE_PARM_DESC(scan_threads, "range-scan threads, 0 or 1 (not part of nthreads)");
+
+static unsigned int scan_len = 100;
+module_param(scan_len, uint, 0444);
+MODULE_PARM_DESC(scan_len, "width of one range scan in keys");
+
 static bool pin = true;
 module_param(pin, bool, 0444);
-MODULE_PARM_DESC(pin, "pin each worker to its own CPU (default: Y)");
+MODULE_PARM_DESC(pin, "pin each thread to its own CPU (default: Y)");
 
 /* false sharing을 막는 정렬 (ds_ops.h 참고) */
 struct bench_worker {
 	struct rnd_state rnd;
 	struct completion done;
-	u64 ops;
+	u64 ops;	/* 워커는 연산 수, 스캔 스레드는 스캔 횟수 */
 	u64 ins_ok;	/* 성공한 삽입 */
 	u64 rem_ok;	/* 성공한 삭제 */
 	u64 errors;	/* ds_ops 규칙에 없는 반환값 */
+	u64 scan_keys;	/* 스캔 스레드가 센 키의 합 */
 } __aligned(BENCH_CACHE_ALIGN);
 
+/* 앞의 nthreads개가 워커, 그 뒤 scan_threads개가 스캔 스레드 */
 static struct bench_worker workers[BENCH_MAX_THREADS];
+static unsigned int nall;	/* nthreads + scan_threads */
 
-static DECLARE_COMPLETION(all_ready);	/* 워커 전원이 출발선에 섰다 */
+static DECLARE_COMPLETION(all_ready);	/* 전원이 출발선에 섰다 */
 static DECLARE_COMPLETION(start_gate);	/* 출발 신호 */
 static atomic_t nready = ATOMIC_INIT(0);
 static bool stop_flag __read_mostly;
+
+/* 출발선에 섰다고 알리고 출발 신호를 기다린다 */
+static void wait_for_start(void)
+{
+	if (atomic_inc_return(&nready) == (int)nall)
+		complete(&all_ready);
+	wait_for_completion(&start_gate);
+}
 
 static int worker_fn(void *arg)
 {
@@ -92,9 +116,7 @@ static int worker_fn(void *arg)
 	u32 insert_thr = search_pct + insert_pct;
 	u64 ops = 0, ins_ok = 0, rem_ok = 0, errors = 0;
 
-	if (atomic_inc_return(&nready) == (int)nthreads)
-		complete(&all_ready);
-	wait_for_completion(&start_gate);
+	wait_for_start();
 
 	while (!READ_ONCE(stop_flag)) {
 		u64 key = 1 + prandom_u32_state(&w->rnd) % range;
@@ -130,7 +152,32 @@ static int worker_fn(void *arg)
 	complete_and_exit(&w->done, 0);
 }
 
-/* 워커 n개를 멈추고 전원이 끝날 때까지 기다린다 */
+/*
+ * 스캔 스레드: 무작위 lo에서 [lo, lo + scan_len - 1]의 키를 센다.
+ * 구간이 키 공간 끝(2 * nkeys)을 넘어가도 된다. 그만큼 덜 세어질 뿐이다.
+ */
+static int scanner_fn(void *arg)
+{
+	struct bench_worker *w = arg;
+	u32 range = 2 * nkeys;
+	u64 scans = 0, keys = 0;
+
+	wait_for_start();
+
+	while (!READ_ONCE(stop_flag)) {
+		u64 lo = 1 + prandom_u32_state(&w->rnd) % range;
+
+		keys += bench_ds.range(lo, lo + scan_len - 1);
+		scans++;
+		cond_resched();
+	}
+
+	w->ops = scans;
+	w->scan_keys = keys;
+	complete_and_exit(&w->done, 0);
+}
+
+/* 스레드 n개를 멈추고 전원이 끝날 때까지 기다린다 */
 static void __init stop_workers(unsigned int n)
 {
 	unsigned int i;
@@ -161,7 +208,7 @@ static int __init start_workers(void)
 	unsigned int ncpus = num_online_cpus();
 	unsigned int i;
 
-	for (i = 0; i < nthreads; i++) {
+	for (i = 0; i < nall; i++) {
 		struct bench_worker *w = &workers[i];
 		struct task_struct *task;
 
@@ -169,14 +216,18 @@ static int __init start_workers(void)
 		prandom_seed_state(&w->rnd,
 				   BENCH_SEED + (i + 1) * GOLDEN_RATIO_64);
 
-		task = kthread_create(worker_fn, w, "bench/%u", i);
+		if (i < nthreads)
+			task = kthread_create(worker_fn, w, "bench/%u", i);
+		else
+			task = kthread_create(scanner_fn, w, "bench_scan/%u",
+					      i - nthreads);
 		if (IS_ERR(task)) {
-			pr_err("bench: cannot create worker %u\n", i);
+			pr_err("bench: cannot create thread %u\n", i);
 			stop_workers(i);
 			return PTR_ERR(task);
 		}
 		/*
-		 * 워커마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다.
+		 * 스레드마다 CPU 하나에 고정한다. 깨우기 전에 해야 한다.
 		 * 번호가 큰 CPU부터 쓴다. CPU 0에는 다른 일이 몰리기 쉬워서
 		 * CPU를 전부 쓸 때만 마지막으로 쓴다.
 		 */
@@ -236,10 +287,20 @@ static int __init check_params(void)
 		pr_err("bench: nthreads must be 1..%d\n", BENCH_MAX_THREADS);
 		return -EINVAL;
 	}
-	/* CPU보다 워커가 많으면 한 CPU를 나눠 쓰게 되어 측정 의미가 없다 */
-	if (nthreads > num_online_cpus()) {
-		pr_err("bench: nthreads=%u exceeds %u online CPUs\n",
-		       nthreads, num_online_cpus());
+	/* RESULT에 스캔 스레드 수를 적는 칸이 없어서 0이나 1만 받는다 */
+	if (scan_threads > 1) {
+		pr_err("bench: scan_threads must be 0 or 1\n");
+		return -EINVAL;
+	}
+	if (nthreads + scan_threads > BENCH_MAX_THREADS) {
+		pr_err("bench: nthreads + scan_threads must be at most %d\n",
+		       BENCH_MAX_THREADS);
+		return -EINVAL;
+	}
+	/* CPU보다 스레드가 많으면 한 CPU를 나눠 쓰게 되어 측정 의미가 없다 */
+	if (nthreads + scan_threads > num_online_cpus()) {
+		pr_err("bench: nthreads=%u + scan_threads=%u exceeds %u online CPUs\n",
+		       nthreads, scan_threads, num_online_cpus());
 		return -EINVAL;
 	}
 	if (nkeys < 1 || nkeys > BENCH_MAX_NKEYS) {
@@ -255,18 +316,24 @@ static int __init check_params(void)
 		pr_err("bench: search_pct + insert_pct must be 0..100\n");
 		return -EINVAL;
 	}
+	if (scan_threads && (scan_len < 1 || scan_len > 2 * BENCH_MAX_NKEYS)) {
+		pr_err("bench: scan_len must be 1..%u\n", 2 * BENCH_MAX_NKEYS);
+		return -EINVAL;
+	}
 	return 0;
 }
 
 static int __init bench_init(void)
 {
 	u64 t0, t1, ops = 0, ins_ok = 0, rem_ok = 0, errors = 0;
+	u64 scan_ops = 0, scan_keys = 0;
 	unsigned int i;
 	int ret;
 
 	ret = check_params();
 	if (ret)
 		return ret;
+	nall = nthreads + scan_threads;
 
 	ret = bench_ds.init();
 	if (ret) {
@@ -289,7 +356,7 @@ static int __init bench_init(void)
 
 	msleep(duration_ms);
 
-	stop_workers(nthreads);
+	stop_workers(nall);
 	t1 = ktime_get_ns();
 
 	for (i = 0; i < nthreads; i++) {
@@ -298,15 +365,22 @@ static int __init bench_init(void)
 		rem_ok += workers[i].rem_ok;
 		errors += workers[i].errors;
 	}
+	for (i = nthreads; i < nall; i++) {
+		scan_ops += workers[i].ops;
+		scan_keys += workers[i].scan_keys;
+	}
 
-	/* scan_len, scan_ops 칸은 5단계에서 채운다 */
-	pr_info("RESULT,%s,%u,%u,%u,%u,%u,0,%llu,0,%llu\n",
+	pr_info("RESULT,%s,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu\n",
 		bench_ds.name, nthreads, nkeys, search_pct, insert_pct,
-		100 - search_pct - insert_pct, ops, t1 - t0);
-	/* 확인용. size = 끝났을 때 들어 있어야 할 원소 수 */
-	pr_info("bench: %s: insert_ok=%llu remove_ok=%llu errors=%llu size=%llu\n",
+		100 - search_pct - insert_pct, scan_threads ? scan_len : 0,
+		ops, scan_ops, t1 - t0);
+	/*
+	 * 확인용. size = 끝났을 때 들어 있어야 할 원소 수,
+	 * scan_keys = 스캔이 센 키의 합 (스캔 한 번에 평균 scan_len / 2개쯤)
+	 */
+	pr_info("bench: %s: insert_ok=%llu remove_ok=%llu errors=%llu size=%llu scan_keys=%llu\n",
 		bench_ds.name, ins_ok, rem_ok, errors,
-		nkeys + ins_ok - rem_ok);
+		nkeys + ins_ok - rem_ok, scan_keys);
 	return 0;
 
 err_destroy:
