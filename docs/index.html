@@ -352,7 +352,7 @@ footer ol{font-size:15px}
 <tr class="core"><td><span class="nm"><span class="dot" style="background:var(--blue)"></span>skip list v2 (노드별 락) <span class="star">핵심</span></span></td><td><span class="y">됨 (락 없이)</span></td><td><span class="y">됨 (다른 구간이면)</span></td><td>우리의 기여</td><td>C</td></tr>
 </tbody></table></div>
 <p class="small mute" style="margin-top:10px">v3(RCU로 탐색하는 skip list)는 여유가 있을 때만 D가 시도한다.</p>
-<p class="small mute"><b>2026-11-24 첫 회의에서 확정했다.</b> maple tree(커널 6.1부터) 대신 xarray를 쓰고, 스레드는 1·2·4·8로 잰다. 최종 측정은 강성준의 VM(커널 5.4.214, vCPU 8개)에서 한다. 팀원 VM은 커널 5.15.0이라서 코드는 두 커널에서 모두 빌드되어야 한다.</p>
+<p class="small mute"><b>2026-11-24 첫 회의에서 확정했다.</b> maple tree(커널 6.1부터) 대신 xarray를 쓰고, 스레드는 1·2·4·8로 잰다. 최종 측정은 강성준의 VM(커널 5.4.214, vCPU 8개)에서 한다. 팀원 VM은 커널 5.15.0이라서 코드는 두 커널에서 모두 빌드되어야 한다. 스레드 수는 2026-11-30에 1·2·4·6·8로 바꿨다.</p>
 <div class="g2" style="margin-top:24px">
 <div class="card"><h3>v1이 왜 필요한가</h3><p style="margin-top:8px">속도 차이가 자료구조 때문인지 락 때문인지 나눠서 말하기 위해서다.</p>
 <div class="pairs">
@@ -408,13 +408,13 @@ footer ol{font-size:15px}
 <p>모든 구현을 같은 VM, 같은 조건에서 돌린다. VM이라 값이 흔들리므로 조건마다 5번 반복해 평균과 편차를 낸다.</p></div>
 <div class="vars">
 <div class="card"><h4>원소 수</h4><div class="chips"><span class="chip">1만</span><span class="chip">10만</span><span class="chip">100만</span></div></div>
-<div class="card"><h4>스레드 수</h4><div class="chips"><span class="chip">1</span><span class="chip">2</span><span class="chip">4</span><span class="chip">8</span></div><p class="small mute" style="margin:10px 0 0">측정 VM의 vCPU를 8개로 맞춘다</p></div>
+<div class="card"><h4>스레드 수</h4><div class="chips"><span class="chip">1</span><span class="chip">2</span><span class="chip">4</span><span class="chip">6</span><span class="chip">8</span></div><p class="small mute" style="margin:10px 0 0">측정 VM의 vCPU는 8개다. 주된 비교는 6스레드까지이고 8스레드는 참고 값이다</p></div>
 <div class="card"><h4>작업 비율 (탐색·삽입·삭제)</h4><div class="chips"><span class="chip">100·0·0</span><span class="chip">90·5·5</span><span class="chip">50·25·25</span><span class="chip">0·50·50</span></div></div>
 </div>
 <div class="figs">
-<div class="big"><b>48</b><span>조건 (3 × 4 × 4)</span></div>
-<div class="big"><b>1,200</b><span>번 실행 (구현 5개 × 반복 5번)</span></div>
-<div class="big"><b>약 1시간</b><span>한 번에 3초씩 돌릴 때</span></div>
+<div class="big"><b>60</b><span>조건 (3 × 5 × 4)</span></div>
+<div class="big"><b>1,500</b><span>번 실행 (구현 5개 × 반복 5번)</span></div>
+<div class="big"><b>약 75분</b><span>한 번에 3초씩 돌릴 때</span></div>
 <div class="big"><b>+1</b><span>범위 탐색 실험: 스캔 1 + 쓰기 1·2·4, 스캔 길이 100·1,000</span></div>
 </div>
 <div class="g2">
@@ -430,6 +430,7 @@ footer ol{font-size:15px}
 <li><b>삽입과 삭제를 같은 비율로 섞는다.</b> 원소 수가 일정하게 유지되고, 과제 요건인 삭제 성능도 함께 잰다.</li>
 <li><b>범위 탐색을 넣었다.</b> 과제 요건인 순회(traverse)를 재고, 락 범위 차이가 가장 크게 드러난다.</li>
 <li><b>스레드를 8개까지 늘렸다.</b> 4개까지로는 확장성 곡선이 약하다. 측정 VM의 vCPU를 8개로 맞춘다.</li>
+<li><b>6스레드를 넣고 주된 비교로 삼는다.</b> 측정 VM의 호스트(M2 Pro)는 성능 코어가 6개다. 1차 측정에서 자료구조 없이 측정 틀만 도는 더미가 6스레드에서 5.5배까지 올랐는데 8스레드에서는 6.6배에 그쳤다. 8스레드 값에는 락 경쟁과 느린 코어가 섞이므로 참고 값으로 따로 표시한다.</li>
 <li><b>maple tree 대신 xarray를 쓴다.</b> maple tree는 커널 6.1부터 있는데 측정 커널은 5.4, 팀원 커널은 5.15다.</li>
 </ul></div>
 </div>
@@ -541,7 +542,7 @@ footer ol{font-size:15px}
 <li>rbtree + spinlock / rwlock, range 포함</li>
 <li>모든 구현 통합, 정합성 테스트 실행</li>
 </ul>
-<dl class="rk"><dt>산출물</dt><dd><code>harness/harness.c</code> <code>ds/rbtree_lock.c</code> <code>Makefile</code></dd><dt>완료 기준</dt><dd>bench_rb.ko가 1·2·4·8 스레드에서 RESULT를 출력하고, 같은 조건 5번의 편차가 10% 안팎이며, rmmod 후 누수가 없다</dd><dt>발표</dt><dd>실험 환경과 방법</dd></dl>
+<dl class="rk"><dt>산출물</dt><dd><code>harness/harness.c</code> <code>ds/rbtree_lock.c</code> <code>Makefile</code></dd><dt>완료 기준</dt><dd>bench_rb.ko가 1·2·4·6·8 스레드에서 RESULT를 출력하고, 같은 조건 5번의 편차가 10% 안팎이며, rmmod 후 누수가 없다</dd><dt>발표</dt><dd>실험 환경과 방법</dd></dl>
 </article>
 <article class="role" style="--c:var(--slate)">
 <div class="rh"><span class="rl">B</span><div><h3>이은찬</h3><p>skip list v1 + 정합성 검증</p></div></div>
@@ -664,7 +665,7 @@ footer ol{font-size:15px}
 <li><b>RESULT 형식</b>: 11칸. 처리량은 ops를 elapsed_ns로 나눈다</li>
 <li><b>최종 측정 VM</b>: 강성준의 VM (커널 5.4.214, vCPU 8개). 팀원 VM은 커널 5.15.0</li>
 <li><b>maple tree 대신 xarray</b>: 커널 5.4와 5.15에는 maple tree가 없다</li>
-<li><b>스레드 수</b>: 1·2·4·8</li>
+<li><b>스레드 수</b>: 1·2·4·8 (2026-11-30에 1·2·4·6·8로 바꿨다. 주된 비교는 6스레드까지)</li>
 </ul>
 <p class="small mute" style="margin:10px 0 0">규칙의 기준은 저장소의 <code>include/ds_ops.h</code> 주석이다.</p></div>
 </div></section>

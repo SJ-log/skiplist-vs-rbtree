@@ -37,7 +37,7 @@ ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 # 기본 조건 (docs/index.html의 실험 설계)
 DEF_NKEYS="10000 100000 1000000"
-DEF_THREADS="1 2 4 8"
+DEF_THREADS="1 2 4 6 8"              # 주된 비교는 6까지, 8은 참고 값
 DEF_MIXES="100:0 90:5 50:25 0:50"   # 탐색:삽입. 나머지가 삭제
 DEF_REPS=5
 DEF_DURATION_MS=3000
