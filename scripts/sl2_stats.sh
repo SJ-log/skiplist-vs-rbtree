@@ -8,6 +8,8 @@
 #   sudo bash scripts/sl2_stats.sh   수집
 #   make                             끝나면 카운터 없는 빌드로 되돌린다
 #   bash scripts/sl2_stats.sh -h     옵션 설명
+#   bash scripts/sl2_stats.sh -S results/sl2_stats_....csv
+#                                    측정 없이 원본 CSV에서 요약만 다시 만든다
 #
 # 측정 한 번:
 #   sync -> dmesg -C -> insmod bench_sl2.ko <조건> -> rmmod
@@ -21,11 +23,22 @@
 #
 # 남기는 파일 (results/sl2_stats_<날짜>_<시각>):
 #   .csv          측정마다 한 줄 (원본)
-#   _summary.csv  조건마다 한 줄. 반복을 합쳐 "시도 100만 번당 횟수"로 낸다
+#   _summary.csv  조건마다 한 줄. "시도 100만 번당 횟수"의 중앙값·최댓값·합산값
 #   .info         측정 환경
+#   .warn.log     CPU 멈춤 경고가 나온 측정의 커널 로그 (있을 때만)
 #
 # 시도 횟수는 ops x 비율로 어림한다 (측정 틀이 연산 종류를 난수로 고른다).
 #   삽입 시도 = ops x insert / 100, 삭제 시도 = ops x remove / 100
+#
+# 카운터는 "다시 한 횟수"를 센다. 다시 한 연산의 수가 아니다. 락을 쥔 스레드가
+# 잠깐 멈추면(VM에서 vCPU가 밀려날 때) 기다리는 스레드 하나가 수십만 번을
+# 돌 수 있어서 측정 한 번의 값이 크게 튄다. 그래서 요약은 반복의 중앙값을
+# 앞에 두고 최댓값을 같이 남긴다.
+#
+# 커널이 "soft lockup"이나 RCU stall 을 알려도 멈추지 않고 그 측정에 표시만
+# 한다 (CSV의 stall 칸, .warn.log). 정지 신호가 늦게 도착해 측정이 길어진
+# 것이고, 횟수를 시도 수로 나누는 이 분석에는 영향이 없다. 처리량을 재는
+# run_bench.sh 는 같은 경고에서 멈춘다. Oops 같은 다른 문제에서는 여기서도 멈춘다.
 #
 # 카운터를 켠 빌드는 세는 비용이 붙으므로 이 결과의 ops 를 처리량 비교에
 # 쓰지 않는다. 처리량은 scripts/run_bench.sh 로 따로 잰다.
@@ -44,12 +57,14 @@ DEF_MIXES="90:5 50:25 0:50"         # 탐색:삽입. 나머지가 삭제
 DEF_REPS=3
 DEF_DURATION_MS=3000
 
-# 커널 로그에 이런 줄이 있으면 측정을 믿을 수 없다
-BAD_RE='Oops|BUG:|WARNING:|Call [Tt]race|Unable to handle kernel|Kernel panic'
-BAD_RE="$BAD_RE|soft lockup|self-detected stall|detected stalls|unknown parameter"
+# CPU 하나가 오래 쉬지 못했다는 경고. 측정은 끝까지 돌았으므로 표시만 한다
+STALL_RE='soft lockup|self-detected stall|detected stalls'
+# 이런 줄이 있으면 측정을 믿을 수 없다. 위의 경고 줄은 빼고 본다
+# ("watchdog: BUG: soft lockup"에도 "BUG:"가 들어 있다)
+FATAL_RE='Oops|BUG:|WARNING:|Unable to handle kernel|Kernel panic|unknown parameter'
 
 CSV_HEADER="threads,nkeys,search,insert,remove,rep,ops,elapsed_ns,insert_ok,remove_ok"
-CSV_HEADER="$CSV_HEADER,insert_retry,remove_retry,insert_wait_link,insert_wait_unlink"
+CSV_HEADER="$CSV_HEADER,insert_retry,remove_retry,insert_wait_link,insert_wait_unlink,stall"
 
 NKEYS=""
 THREADS=""
@@ -57,14 +72,18 @@ MIXES=""
 REPS=""
 DURATION_MS=""
 OUT=""
+SUM_ONLY=""
 
 LOADED=0    # 1이면 모듈이 올라가 있다. 끝날 때 내린다
 KEEP=0      # 1이면 커널 상태가 이상하므로 rmmod를 시도하지 않는다
 DONE=0
 TOTAL=0
+STALLS=0    # CPU 멈춤 경고가 나온 측정 수
+SUMMARIZED=0
 SUMMARY=""
 INFO_FILE=""
 FAIL_LOG=""
+WARN_LOG=""
 
 usage() {
     cat <<EOF
@@ -77,9 +96,13 @@ Usage: sudo bash $0 [options]
   -r N     repetitions             (default: $DEF_REPS)
   -d MS    duration_ms per run     (default: $DEF_DURATION_MS)
   -o FILE  output CSV              (default: results/sl2_stats_<date>_<time>.csv)
+  -S FILE  do not measure: rebuild FILE's _summary.csv from the raw CSV
+           (no sudo needed; also works on a run that stopped early)
   -h       show this help
 
 Thread counts above the number of online CPUs are skipped.
+A run that triggers a soft lockup or RCU stall warning is kept and marked
+(stall column); any other kernel problem stops the script.
 Build first with: make SL2_STATS=1
 EOF
 }
@@ -128,7 +151,14 @@ cleanup() {
     if [ "$LOADED" -eq 1 ] && [ "$KEEP" -eq 0 ] && is_loaded "$MOD"; then
         rmmod "$MOD" || echo "[STOP] could not rmmod $MOD; reboot before the next run" >&2
     fi
-    for f in "$OUT" "$SUMMARY" "$INFO_FILE" "$FAIL_LOG"; do
+    # 도중에 멈췄어도 그때까지 모은 것으로 요약을 남긴다
+    if [ "$DONE" -gt 0 ] && [ "$SUMMARIZED" -eq 0 ]; then
+        if write_summary; then
+            print_summary || true
+            echo "[info] stopped early: summary covers the $DONE runs that finished" >&2
+        fi
+    fi
+    for f in "$OUT" "$SUMMARY" "$INFO_FILE" "$FAIL_LOG" "$WARN_LOG"; do
         if [ -n "$f" ] && [ -e "$f" ]; then
             give_back "$f"
         fi
@@ -146,6 +176,13 @@ stop_with_log() {
     done
     echo "[STOP] kernel log saved to $FAIL_LOG" >&2
     exit 1
+}
+
+# 로그에 믿을 수 없게 만드는 줄이 있나. CPU 멈춤 경고 줄은 빼고 본다. $1 로그
+has_fatal() {
+    awk -v s="$STALL_RE" -v f="$FATAL_RE" '
+        $0 !~ s && $0 ~ f { found = 1 }
+        END { exit !found }' <<<"$1"
 }
 
 # 로그에서 "이름=숫자"의 숫자를 꺼낸다. 없으면 빈 줄. $1 이름  $2 로그
@@ -168,6 +205,7 @@ run_one() {
     local log line nlines v name
     local f_tag f_ds f_th f_nk f_se f_ins f_rem f_sl f_ops f_sops f_el f_extra
     local ins_ok rem_ok errs s_ir s_rr s_wl s_wu
+    local stall=0 tail=""
 
     sync
     dmesg -C
@@ -178,7 +216,7 @@ run_one() {
     fi
 
     log=$(dmesg)
-    if grep -Eq "$BAD_RE" <<<"$log"; then
+    if has_fatal "$log"; then
         KEEP=1
         stop_with_log "kernel reported a problem while $MOD ran ($cond)" \
             "$MOD is left loaded: reboot before measuring again"
@@ -192,9 +230,17 @@ run_one() {
 
     # RESULT, bench:, STAT 가 모두 들어 있다 (insmod 뒤로 로그를 비우지 않았다)
     log=$(dmesg)
-    if grep -Eq "$BAD_RE" <<<"$log"; then
+    if has_fatal "$log"; then
         stop_with_log "kernel reported a problem while unloading $MOD ($cond)" \
             "reboot before measuring again"
+    fi
+    if grep -Eq "$STALL_RE" <<<"$log"; then
+        stall=1
+        STALLS=$((STALLS + 1))
+        {
+            echo "==== $cond rep=$rep"
+            echo "$log"
+        } >>"$WARN_LOG"
     fi
 
     nlines=$(grep -c 'RESULT,' <<<"$log" || true)
@@ -247,48 +293,86 @@ run_one() {
         fi
     done
 
-    echo "$f_th,$f_nk,$f_se,$f_ins,$f_rem,$rep,$f_ops,$f_el,$ins_ok,$rem_ok,$s_ir,$s_rr,$s_wl,$s_wu" >>"$OUT"
+    echo "$f_th,$f_nk,$f_se,$f_ins,$f_rem,$rep,$f_ops,$f_el,$ins_ok,$rem_ok,$s_ir,$s_rr,$s_wl,$s_wu,$stall" >>"$OUT"
 
+    if [ "$stall" -eq 1 ]; then
+        tail=$(awk -v e="$f_el" 'BEGIN { printf "  [stall: ran %.1f s]", e / 1e9 }')
+    fi
     DONE=$((DONE + 1))
-    printf '[%d/%d] nkeys=%-7s threads=%-2s mix=%s/%s/%s rep=%s  retry ins=%s rem=%s  wait link=%s unlink=%s\n' \
-        "$DONE" "$TOTAL" "$nk" "$th" "$se" "$ins" "$rem" "$rep" "$s_ir" "$s_rr" "$s_wl" "$s_wu"
+    printf '[%d/%d] nkeys=%-7s threads=%-2s mix=%s/%s/%s rep=%s  retry ins=%s rem=%s  wait link=%s unlink=%s%s\n' \
+        "$DONE" "$TOTAL" "$nk" "$th" "$se" "$ins" "$rem" "$rep" "$s_ir" "$s_rr" "$s_wl" "$s_wu" "$tail"
 }
 
-# 원본 CSV를 조건별로 합쳐 요약 CSV를 만든다. 반복은 횟수를 더한 뒤에 나눈다
+# 원본 CSV를 조건별로 묶어 요약 CSV를 만든다.
+# 측정마다 "시도 100만 번당 횟수"를 구하고 반복의 중앙값(_med)과 최댓값(_max)을
+# 낸다. _per_m 은 반복의 횟수를 모두 더한 뒤 나눈 값이라 튄 측정에 끌려간다.
 write_summary() {
     awk -F, '
     function per_m(x, d) { return d > 0 ? x / d * 1000000 : 0 }
+    # a[k, 1..m]의 중앙값을 MED에, 최댓값을 MAX에 둔다 (mawk에는 asort가 없다)
+    function spread(a, k, m,    i, j, t) {
+        for (i = 1; i <= m; i++)
+            tmp[i] = a[k, i]
+        for (i = 2; i <= m; i++) {
+            t = tmp[i]
+            for (j = i - 1; j >= 1 && tmp[j] > t; j--)
+                tmp[j + 1] = tmp[j]
+            tmp[j + 1] = t
+        }
+        MED = (m % 2) ? tmp[(m + 1) / 2] : (tmp[m / 2] + tmp[m / 2 + 1]) / 2
+        MAX = tmp[m]
+    }
     NR == 1 { next }
     {
         k = $2 "," $3 "," $4 "," $5 "," $1
         if (!(k in runs))
             order[++n] = k
-        runs[k]++
-        ia[k] += $7 * $4 / 100
-        ra[k] += $7 * $5 / 100
+        r = ++runs[k]
+        ai = $7 * $4 / 100
+        ar = $7 * $5 / 100
+        ia[k] += ai
+        ra[k] += ar
         io[k] += $9
         ro[k] += $10
         ir[k] += $11
         rr[k] += $12
         wl[k] += $13
         wu[k] += $14
+        st[k] += $15
+        pir[k, r] = per_m($11, ai)
+        prr[k, r] = per_m($12, ar)
+        pwl[k, r] = per_m($13, ai)
+        pwu[k, r] = per_m($14, ai)
     }
     END {
-        print "nkeys,search,insert,remove,threads,runs,insert_attempts,remove_attempts,insert_ok,remove_ok,insert_retry,remove_retry,insert_wait_link,insert_wait_unlink,insert_retry_per_m,remove_retry_per_m,insert_wait_link_per_m,insert_wait_unlink_per_m"
+        printf "nkeys,search,insert,remove,threads,runs,stalls,"
+        printf "insert_attempts,remove_attempts,insert_ok,remove_ok,"
+        printf "insert_retry,remove_retry,insert_wait_link,insert_wait_unlink,"
+        printf "insert_retry_per_m,remove_retry_per_m,insert_wait_link_per_m,insert_wait_unlink_per_m,"
+        printf "insert_retry_med,remove_retry_med,insert_wait_link_med,insert_wait_unlink_med,"
+        printf "insert_retry_max,remove_retry_max,insert_wait_link_max,insert_wait_unlink_max\n"
         for (i = 1; i <= n; i++) {
             k = order[i]
-            printf "%s,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f\n",
-                k, runs[k], ia[k], ra[k], io[k], ro[k],
+            m = runs[k]
+            printf "%s,%d,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f",
+                k, m, st[k], ia[k], ra[k], io[k], ro[k],
                 ir[k], rr[k], wl[k], wu[k],
                 per_m(ir[k], ia[k]), per_m(rr[k], ra[k]),
                 per_m(wl[k], ia[k]), per_m(wu[k], ia[k])
+            spread(pir, k, m); m1 = MED; x1 = MAX
+            spread(prr, k, m); m2 = MED; x2 = MAX
+            spread(pwl, k, m); m3 = MED; x3 = MAX
+            spread(pwu, k, m); m4 = MED; x4 = MAX
+            printf ",%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+                m1, m2, m3, m4, x1, x2, x3, x4
         }
     }' "$OUT" >"$SUMMARY"
+    SUMMARIZED=1
 }
 
 print_summary() {
     echo
-    echo "시도 100만 번당 횟수 (반복 합산)"
+    echo "시도 100만 번당 횟수. 앞의 네 칸은 반복의 중앙값, 뒤의 두 칸은 최댓값"
     echo "  ins_retry  삽입 검증 실패          / 삽입 시도"
     echo "  rem_retry  삭제 검증 실패          / 삭제 시도"
     echo "  wait_unl   지워지는 중인 같은 키   / 삽입 시도"
@@ -296,17 +380,18 @@ print_summary() {
     echo
     awk -F, '
     NR == 1 {
-        printf "%8s %-9s %7s %12s %12s %12s %12s\n",
-            "nkeys", "mix", "threads", "ins_retry", "rem_retry", "wait_unl", "wait_link"
+        printf "%7s %-9s %3s %4s %11s %11s %11s %10s %12s %12s\n",
+            "nkeys", "mix", "thr", "runs", "ins_retry", "rem_retry",
+            "wait_unl", "wait_link", "ins_max", "unl_max"
         next
     }
     {
-        printf "%8s %-9s %7s %12s %12s %12s %12s\n",
-            $1, $2 "/" $3 "/" $4, $5, $15, $16, $18, $17
+        printf "%7s %-9s %3s %4s %11s %11s %11s %10s %12s %12s\n",
+            $1, $2 "/" $3 "/" $4, $5, $6, $20, $21, $23, $22, $24, $27
     }' "$SUMMARY"
 }
 
-while getopts ":n:t:x:r:d:o:h" opt; do
+while getopts ":n:t:x:r:d:o:S:h" opt; do
     case $opt in
     n) NKEYS=$OPTARG ;;
     t) THREADS=$OPTARG ;;
@@ -314,6 +399,7 @@ while getopts ":n:t:x:r:d:o:h" opt; do
     r) REPS=$OPTARG ;;
     d) DURATION_MS=$OPTARG ;;
     o) OUT=$OPTARG ;;
+    S) SUM_ONLY=$OPTARG ;;
     h)
         usage
         exit 0
@@ -325,6 +411,29 @@ done
 shift $((OPTIND - 1))
 if [ $# -ne 0 ]; then
     die "unexpected argument: $1 (see -h)"
+fi
+
+# ---- -S: 측정 없이 요약만 ----
+
+if [ -n "$SUM_ONLY" ]; then
+    case $SUM_ONLY in
+    *_summary.csv) die "give the raw CSV, not the summary: $SUM_ONLY" ;;
+    *.csv) ;;
+    *) die "-S needs a .csv file: $SUM_ONLY" ;;
+    esac
+    if [ ! -f "$SUM_ONLY" ]; then
+        die "no such file: $SUM_ONLY"
+    fi
+    if [ "$(wc -l <"$SUM_ONLY")" -lt 2 ]; then
+        die "$SUM_ONLY has no measurements"
+    fi
+    OUT=$SUM_ONLY
+    SUMMARY="${OUT%.csv}_summary.csv"
+    write_summary
+    print_summary
+    echo
+    echo "summary -> $SUMMARY"
+    exit 0
 fi
 
 : "${NKEYS:=$DEF_NKEYS}" "${THREADS:=$DEF_THREADS}" "${MIXES:=$DEF_MIXES}"
@@ -410,6 +519,7 @@ fi
 SUMMARY="${OUT%.csv}_summary.csv"
 INFO_FILE="${OUT%.csv}.info"
 FAIL_LOG="${OUT%.csv}.fail.log"
+WARN_LOG="${OUT%.csv}.warn.log"
 
 n_nkeys=0
 for v in $NKEYS; do
@@ -467,3 +577,7 @@ print_summary
 echo
 echo "DONE: $DONE runs -> $OUT"
 echo "      summary -> $SUMMARY"
+if [ "$STALLS" -gt 0 ]; then
+    echo "      $STALLS runs had a CPU stall warning (kept, marked in the stall column)"
+    echo "      kernel logs -> $WARN_LOG"
+fi
