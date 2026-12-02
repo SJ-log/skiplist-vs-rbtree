@@ -90,20 +90,6 @@ static void sl_destroy(void)
 	sl_head = NULL;
 }
 
-/* Geometric height distribution with promotion probability 1/2. */
-static unsigned int sl_random_height(void)
-{
-	u32 bits = get_random_u32();
-	unsigned int height = 1;
-
-	while (height < SL_MAX_LEVEL && (bits & 1U)) {
-		height++;
-		bits >>= 1;
-	}
-
-	return height;
-}
-
 /*
  * Return the first data node with node->key >= key, or NULL.
  *

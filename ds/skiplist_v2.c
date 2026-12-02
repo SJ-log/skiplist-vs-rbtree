@@ -159,20 +159,6 @@ static struct sl2_node *sl2_alloc_node(u64 key, unsigned int height)
 	return node;
 }
 
-/* v1의 sl_random_height()와 같다. 층 분포가 같아야 비교가 공정하다. */
-static unsigned int sl2_random_height(void)
-{
-	u32 bits = get_random_u32();
-	unsigned int height = 1;
-
-	while (height < SL_MAX_LEVEL && (bits & 1U)) {
-		height++;
-		bits >>= 1;
-	}
-
-	return height;
-}
-
 /* ---- 2. 자리 찾기와 락 ---- */
 
 /*
@@ -337,7 +323,7 @@ static int sl2_insert(u64 key)
 	if (!key || key == SL2_KEY_MAX)
 		return -EINVAL;
 
-	node = sl2_alloc_node(key, sl2_random_height());
+	node = sl2_alloc_node(key, sl_random_height());
 	if (!node)
 		return -ENOMEM;
 	top = node->base.height - 1;
