@@ -65,3 +65,19 @@ ifeq ($(SL_V2_CONCURRENT_TEST),1)
 obj-m += test_sl2_concurrent.o
 test_sl2_concurrent-objs := tests/skiplist_v2_concurrent_test.o tests/skiplist_validate.o
 endif
+
+
+# Build common mixed-operation tests with: make DS_MIXED_STRESS=1
+ifeq ($(DS_MIXED_STRESS),1)
+obj-m += test_mixed_rb.o
+test_mixed_rb-objs := tests/ds_mixed_stress.o ds/rbtree_lock.o
+
+obj-m += test_mixed_rbw.o
+test_mixed_rbw-objs := tests/ds_mixed_stress.o ds/rbtree_rw.o
+
+obj-m += test_mixed_sl1.o
+test_mixed_sl1-objs := tests/ds_mixed_stress.o ds/skiplist_v1.o
+
+obj-m += test_mixed_sl2.o
+test_mixed_sl2-objs := tests/ds_mixed_stress.o ds/skiplist_v2.o
+endif
