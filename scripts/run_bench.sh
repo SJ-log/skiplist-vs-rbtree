@@ -7,6 +7,7 @@
 #   sudo bash scripts/run_bench.sh              전체 측정
 #   sudo bash scripts/run_bench.sh -q           연결 확인용 짧은 측정
 #   sudo bash scripts/run_bench.sh -m "rb sl1" -t "1 2 4" -r 3
+#   sudo bash scripts/run_bench.sh -R           범위 탐색 실험
 #   bash scripts/run_bench.sh -h                옵션 설명
 #
 # 측정 한 번:
@@ -27,8 +28,12 @@
 #   - RESULT 줄이 없거나 요청한 조건과 다름
 #   - 구현이 ds_ops 규칙에 없는 값을 돌려줌 (errors가 0이 아님)
 #
-# 범위 탐색 실험(scan_threads, scan_len)은 측정 틀 5단계가 들어오면 추가한다.
-# scan_len, scan_ops 칸은 지금도 CSV에 그대로 옮긴다.
+# 범위 탐색 실험: -s 로 스캔 길이를 주면 그 조건에서는 스캔 스레드 하나가
+# 워커와 함께 돈다 (scan_threads=1 scan_len=<길이>). 스캔 스레드는 워커 수에
+# 들어가지 않으므로 CPU가 하나 더 필요하다. 길이 0은 스캔 스레드 없이 재는
+# 기준 조건이다. 스캔이 쓰기를 얼마나 늦추는지 보려면 0을 같이 넣어서 같은
+# 바퀴 안에서 잰다. -R 은 범위 탐색 실험의 조건을 한 번에 고른다.
+# 스캔 횟수는 RESULT의 scan_ops 칸으로 나오고 CSV에 그대로 옮긴다.
 
 set -euo pipefail
 
@@ -41,6 +46,12 @@ DEF_THREADS="1 2 4 6 8"              # 주된 비교는 6까지, 8은 참고 값
 DEF_MIXES="100:0 90:5 50:25 0:50"   # 탐색:삽입. 나머지가 삭제
 DEF_REPS=5
 DEF_DURATION_MS=3000
+DEF_SCANS="0"                       # 스캔 길이. 0은 스캔 스레드 없음
+
+# -R 일 때의 조건: 쓰기만 하는 워커 + 스캔 스레드 1개 (docs/part-A-harness.md)
+RANGE_THREADS="1 2 4"               # 쓰기 스레드 수
+RANGE_MIXES="0:50"
+RANGE_SCANS="0 100 1000"            # 0은 스캔 없이 잰 기준
 
 # -q 일 때의 조건
 QUICK_NKEYS="10000"
@@ -48,6 +59,7 @@ QUICK_THREADS="1 2"
 QUICK_MIXES="100:0 50:25"
 QUICK_REPS=1
 QUICK_DURATION_MS=1000
+QUICK_RANGE_SCANS="0 100"           # -q -R
 
 # 커널 로그에 이런 줄이 있으면 측정을 믿을 수 없다
 BAD_RE='Oops|BUG:|WARNING:|Call [Tt]race|Unable to handle kernel|Kernel panic'
@@ -61,8 +73,11 @@ THREADS=""
 MIXES=""
 REPS=""
 DURATION_MS=""
+SCANS=""
 OUT=""
 QUICK=0
+RANGE=0
+SCAN_MODE=0     # 1이면 스캔 스레드를 쓰는 조건이 하나라도 있다
 
 CUR=""      # insmod를 시도한 모듈. 비어 있지 않으면 끝날 때 내린다
 KEEP=0      # 1이면 커널 상태가 이상하므로 rmmod를 시도하지 않는다
@@ -83,13 +98,21 @@ Usage: sudo bash $0 [options]
            the rest is remove: 90:5 means 90% search, 5% insert, 5% remove
   -r N     repetitions             (default: $DEF_REPS)
   -d MS    duration_ms per run     (default: $DEF_DURATION_MS)
+  -s LIST  scan lengths            (default: "$DEF_SCANS")
+           a length above 0 adds one range-scan thread next to the workers
+           (scan_threads=1 scan_len=N); 0 runs without it, as the baseline
+  -R       range-scan experiment: threads "$RANGE_THREADS", mixes "$RANGE_MIXES",
+           scan lengths "$RANGE_SCANS", output results/scan_<date>_<time>.csv.
+           Other options still override these.
   -o FILE  output CSV              (default: results/bench_<date>_<time>.csv)
   -q       quick smoke test: nkeys "$QUICK_NKEYS", threads "$QUICK_THREADS",
            mixes "$QUICK_MIXES", $QUICK_REPS repetition, $QUICK_DURATION_MS ms,
            output under /tmp. Other options still override these.
+           With -R: mixes "$RANGE_MIXES", scan lengths "$QUICK_RANGE_SCANS".
   -h       show this help
 
-Thread counts above the number of online CPUs are skipped.
+Thread counts above the number of online CPUs are skipped. The scan thread
+needs a CPU of its own, so a scan run with N workers needs N + 1 online CPUs.
 Build the modules first with: make
 EOF
 }
@@ -160,20 +183,34 @@ stop_with_log() {
     exit 1
 }
 
+# 워커 $1개와 스캔 길이 $2가 온라인 CPU에 들어가는가.
+# 스캔 스레드는 워커와 따로 CPU 하나를 쓴다
+scan_fits() {
+    [ "$2" -eq 0 ] || [ $(($1 + 1)) -le "$NCPU" ]
+}
+
 # 측정 한 번. $1 구현  $2 nkeys  $3 threads  $4 search_pct  $5 insert_pct  $6 rep
+# $7 스캔 길이 (0이면 스캔 스레드 없음)
 run_one() {
-    local ds=$1 nk=$2 th=$3 se=$4 ins=$5 rep=$6
+    local ds=$1 nk=$2 th=$3 se=$4 ins=$5 rep=$6 sl=$7
     local rem=$((100 - se - ins))
     local mod="bench_$ds"
     local cond="nkeys=$nk threads=$th mix=$se/$ins/$rem"
-    local log line nlines errs tput v
+    local log line nlines errs tput stput v
     local f_tag f_ds f_th f_nk f_se f_ins f_rem f_sl f_ops f_sops f_el f_extra
+    local -a args
+
+    args=(nthreads="$th" nkeys="$nk" duration_ms="$DURATION_MS"
+          search_pct="$se" insert_pct="$ins")
+    if [ "$sl" -gt 0 ]; then
+        args+=(scan_threads=1 scan_len="$sl")
+        cond="$cond scan_len=$sl"
+    fi
 
     sync
     dmesg -C
     CUR=$mod
-    if ! insmod "$ROOT/$mod.ko" nthreads="$th" nkeys="$nk" \
-            duration_ms="$DURATION_MS" search_pct="$se" insert_pct="$ins"; then
+    if ! insmod "$ROOT/$mod.ko" "${args[@]}"; then
         stop_with_log "insmod $mod failed ($cond)"
     fi
 
@@ -203,7 +240,8 @@ run_one() {
         stop_with_log "elapsed_ns is 0: $line"
     fi
     if [ "$f_th" -ne "$th" ] || [ "$f_nk" -ne "$nk" ] || [ "$f_se" -ne "$se" ] ||
-            [ "$f_ins" -ne "$ins" ] || [ "$f_rem" -ne "$rem" ]; then
+            [ "$f_ins" -ne "$ins" ] || [ "$f_rem" -ne "$rem" ] ||
+            [ "$f_sl" -ne "$sl" ]; then
         stop_with_log "RESULT does not match the request ($cond): $line"
     fi
 
@@ -230,11 +268,22 @@ run_one() {
     echo "$f_ds,$f_th,$f_nk,$f_se,$f_ins,$f_rem,$f_sl,$f_ops,$f_sops,$f_el,$rep,$tput" >>"$OUT"
 
     DONE=$((DONE + 1))
-    printf '[%d/%d] %-6s nkeys=%-8s threads=%-2s mix=%s/%s/%s rep=%s  %s ops/s\n' \
-        "$DONE" "$TOTAL" "$f_ds" "$nk" "$th" "$se" "$ins" "$rem" "$rep" "$tput"
+    if [ "$SCAN_MODE" -eq 0 ]; then
+        printf '[%d/%d] %-6s nkeys=%-8s threads=%-2s mix=%s/%s/%s rep=%s  %s ops/s\n' \
+            "$DONE" "$TOTAL" "$f_ds" "$nk" "$th" "$se" "$ins" "$rem" "$rep" "$tput"
+        return 0
+    fi
+    # 스캔 스레드가 있으면 초당 스캔 횟수도 같이 보여 준다
+    stput="-"
+    if [ "$sl" -gt 0 ]; then
+        stput=$(awk -v o="$f_sops" -v e="$f_el" 'BEGIN { printf "%.0f", o / e * 1e9 }')
+    fi
+    printf '[%d/%d] %-6s nkeys=%-8s threads=%-2s mix=%s/%s/%s scan_len=%-5s rep=%s' \
+        "$DONE" "$TOTAL" "$f_ds" "$nk" "$th" "$se" "$ins" "$rem" "$sl" "$rep"
+    printf '  %s ops/s  %s scans/s\n' "$tput" "$stput"
 }
 
-while getopts ":m:n:t:x:r:d:o:qh" opt; do
+while getopts ":m:n:t:x:r:d:s:o:qRh" opt; do
     case $opt in
     m) MODULES=$OPTARG ;;
     n) NKEYS=$OPTARG ;;
@@ -242,8 +291,10 @@ while getopts ":m:n:t:x:r:d:o:qh" opt; do
     x) MIXES=$OPTARG ;;
     r) REPS=$OPTARG ;;
     d) DURATION_MS=$OPTARG ;;
+    s) SCANS=$OPTARG ;;
     o) OUT=$OPTARG ;;
     q) QUICK=1 ;;
+    R) RANGE=1 ;;
     h)
         usage
         exit 0
@@ -257,6 +308,15 @@ if [ $# -ne 0 ]; then
     die "unexpected argument: $1 (see -h)"
 fi
 
+# 직접 준 옵션이 가장 먼저고, 그다음 -R, 그다음 -q, 마지막이 기본 조건이다
+if [ "$RANGE" -eq 1 ]; then
+    : "${MIXES:=$RANGE_MIXES}"
+    if [ "$QUICK" -eq 1 ]; then
+        : "${SCANS:=$QUICK_RANGE_SCANS}"
+    else
+        : "${THREADS:=$RANGE_THREADS}" "${SCANS:=$RANGE_SCANS}"
+    fi
+fi
 if [ "$QUICK" -eq 1 ]; then
     : "${NKEYS:=$QUICK_NKEYS}" "${THREADS:=$QUICK_THREADS}" "${MIXES:=$QUICK_MIXES}"
     : "${REPS:=$QUICK_REPS}" "${DURATION_MS:=$QUICK_DURATION_MS}"
@@ -264,6 +324,7 @@ else
     : "${NKEYS:=$DEF_NKEYS}" "${THREADS:=$DEF_THREADS}" "${MIXES:=$DEF_MIXES}"
     : "${REPS:=$DEF_REPS}" "${DURATION_MS:=$DEF_DURATION_MS}"
 fi
+: "${SCANS:=$DEF_SCANS}"
 
 # ---- 입력 확인 ----
 
@@ -288,6 +349,17 @@ if ! is_uint "$REPS" || [ "$REPS" -lt 1 ]; then
 fi
 if ! is_uint "$DURATION_MS" || [ "$DURATION_MS" -lt 1 ]; then
     die "bad duration_ms: $DURATION_MS"
+fi
+for v in $SCANS; do
+    if ! is_uint "$v"; then
+        die "bad scan length: $v"
+    fi
+    if [ "$v" -gt 0 ]; then
+        SCAN_MODE=1
+    fi
+done
+if [ -z "${SCANS// /}" ]; then
+    die "no scan length given: use -s \"0\" to run without a scan thread"
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -327,7 +399,11 @@ fi
 
 for m in "${mods[@]}"; do
     params=$(modinfo -p "$ROOT/bench_$m.ko" | sed 's/:.*//')
-    for p in nthreads nkeys duration_ms search_pct insert_pct; do
+    need="nthreads nkeys duration_ms search_pct insert_pct"
+    if [ "$SCAN_MODE" -eq 1 ]; then
+        need="$need scan_threads scan_len"
+    fi
+    for p in $need; do
         if ! grep -qx "$p" <<<"$params"; then
             die "bench_$m.ko has no '$p' parameter (old build?): git pull, then make"
         fi
@@ -352,16 +428,39 @@ if [ ${#run_threads[@]} -eq 0 ]; then
     die "no thread count fits $NCPU online CPUs"
 fi
 
+# 스캔 스레드까지 들어가는 (스레드 수, 스캔 길이) 짝의 개수
+n_pairs=0
+for t in "${run_threads[@]}"; do
+    skipped=0
+    for s in $SCANS; do
+        if scan_fits "$t" "$s"; then
+            n_pairs=$((n_pairs + 1))
+        else
+            skipped=1
+        fi
+    done
+    if [ "$skipped" -eq 1 ]; then
+        note "skipping threads=$t with a scan thread (needs $((t + 1)) CPUs, $NCPU online)"
+    fi
+done
+if [ "$n_pairs" -eq 0 ]; then
+    die "no thread count leaves a CPU for the scan thread ($NCPU online CPUs)"
+fi
+
 # ---- 결과 파일 ----
 
 if [ -z "$OUT" ]; then
     stamp=$(date +%Y%m%d_%H%M%S)
+    prefix=bench
+    if [ "$RANGE" -eq 1 ]; then
+        prefix=scan
+    fi
     if [ "$QUICK" -eq 1 ]; then
-        OUT="/tmp/bench_quick_$stamp.csv"
+        OUT="/tmp/${prefix}_quick_$stamp.csv"
     else
         mkdir -p "$ROOT/results"
         give_back "$ROOT/results"
-        OUT="$ROOT/results/bench_$stamp.csv"
+        OUT="$ROOT/results/${prefix}_$stamp.csv"
     fi
 fi
 case $OUT in
@@ -382,7 +481,7 @@ n_mixes=0
 for v in $MIXES; do
     n_mixes=$((n_mixes + 1))
 done
-TOTAL=$((REPS * n_nkeys * n_mixes * ${#run_threads[@]} * ${#mods[@]}))
+TOTAL=$((REPS * n_nkeys * n_mixes * n_pairs * ${#mods[@]}))
 est=$((TOTAL * (DURATION_MS + 500) / 1000))
 
 trap cleanup EXIT
@@ -402,11 +501,17 @@ trap 'exit 143' TERM
     echo "mixes=$MIXES"
     echo "reps=$REPS"
     echo "duration_ms=$DURATION_MS"
+    if [ "$SCAN_MODE" -eq 1 ]; then
+        echo "scan_lens=$SCANS"
+    fi
 } >"$INFO_FILE"
 echo "$CSV_HEADER" >"$OUT"
 
 echo "run_bench: implementations: ${mods[*]}"
 echo "run_bench: nkeys=[$NKEYS] threads=[${run_threads[*]}] mixes=[$MIXES]"
+if [ "$SCAN_MODE" -eq 1 ]; then
+    echo "run_bench: scan_lens=[$SCANS] (0 = no scan thread)"
+fi
 echo "run_bench: reps=$REPS duration_ms=$DURATION_MS online_cpus=$NCPU"
 echo "run_bench: $TOTAL runs, at least $((est / 60)) min $((est % 60)) s"
 echo "run_bench: writing $OUT"
@@ -419,8 +524,13 @@ for ((rep = 1; rep <= REPS; rep++)); do
             se=${mix%%:*}
             ins=${mix##*:}
             for th in "${run_threads[@]}"; do
-                for ds in "${mods[@]}"; do
-                    run_one "$ds" "$nk" "$th" "$se" "$ins" "$rep"
+                for sl in $SCANS; do
+                    if ! scan_fits "$th" "$sl"; then
+                        continue
+                    fi
+                    for ds in "${mods[@]}"; do
+                        run_one "$ds" "$nk" "$th" "$se" "$ins" "$rep" "$sl"
+                    done
                 done
             done
         done
