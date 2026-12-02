@@ -169,7 +169,7 @@ search(key):
 ```
 insert(key):
     if key == 0 or key == U64_MAX: return -EINVAL    # 예약 키 (4.8절)
-    height = sl2_random_height()             # 1 ~ SL_MAX_LEVEL (4.7절)
+    height = sl_random_height()              # 1 ~ SL_MAX_LEVEL (4.7절)
     top = height - 1                         # 가장 높은 층 번호
     node = kmalloc(...)                      # 락을 잡기 전에 할당
     if node == NULL: return -ENOMEM
@@ -347,12 +347,12 @@ destroy():                       # 한 스레드만 호출한다. 락이 필요 
     (통계 옵션이 켜져 있으면) 재시도 횟수 등을 pr_info 한 줄로 출력
 ```
 
-### 4.7 sl2_random_height — 층 수 정하기
+### 4.7 sl_random_height — 층 수 정하기
 
-v1의 `sl_random_height()`를 **그대로** 옮긴다. 층 분포가 같아야 v1과 v2의 차이가 락 효과만 남는다.
+공유 헤더(`include/skiplist.h`)의 `sl_random_height()`를 v1과 **같이** 쓴다. 층 분포가 같아야 v1과 v2의 차이가 락 효과만 남는다.
 
 ```c
-static unsigned int sl2_random_height(void)
+static inline unsigned int sl_random_height(void)
 {
 	u32 bits = get_random_u32();
 	unsigned int height = 1;
@@ -361,14 +361,15 @@ static unsigned int sl2_random_height(void)
 		height++;
 		bits >>= 1;
 	}
+
 	return height;
 }
 ```
 
 - 난수 하나를 받아 **아래쪽 비트가 1인 동안** 층을 올린다(p = 1/2).
 - 돌려주는 값은 층의 개수(1 ~ 20)다. 가장 높은 층 번호는 `height - 1`이다.
-- v1 파일 안의 `static` 함수라서 가져다 쓸 수 없다. 그래서 복사해 두었다.
-  공유 헤더(`include/skiplist.h`)의 함수 하나를 같이 쓰기로 정했고(9장), 옮기는 PR이 병합되면 이 절을 고친다.
+- 처음에는 v1 파일 안의 `static` 함수라서 가져다 쓸 수 없었고, v2에 `sl2_random_height()`라는 이름으로 복사해 두었다.
+  PR #25(이은찬)가 함수를 공유 헤더로 옮기고 v2의 복사본을 지웠다. 내용은 같아서 층 분포는 바뀌지 않았다.
 
 ### 4.8 예약 키
 
@@ -560,7 +561,7 @@ static void gc_push(struct sl2_node *n)
 | # | 질문 | 누구와 | 답 |
 | --- | --- | --- | --- |
 | 1 | v2가 `struct sl_node`를 끝에 품는 방식으로 가나 | B | 2장대로 구현했다. B의 헤더와 검사 함수는 고치지 않았고, `sl_validate(&sl2_head->base, …)`를 그대로 부른다. 측정 VM(커널 5.4, aarch64)에서 빌드 경고 0 |
-| 2 | 층 수 함수를 공유 헤더로 옮기나 | B | 옮긴다. `include/skiplist.h`의 함수 하나를 v1과 v2가 같이 쓴다. 옮기는 PR은 이은찬이 올린다. 병합되면 4.7절을 고친다 |
+| 2 | 층 수 함수를 공유 헤더로 옮기나 | B | 옮겼다. `include/skiplist.h`의 `sl_random_height()` 하나를 v1과 v2가 같이 쓴다 (PR #25, 이은찬. 4.7절) |
 | 3 | 해제 시점이 구현마다 다른 것을 어떻게 하나 | A | 그대로 둔다. v1·v2는 `destroy`까지 모으고 rbtree는 바로 `kfree`한다. 차이는 `bench_rbd` 실측(미루면 21 ~ 33% 느림)으로 발표에서 밝힌다(7장) |
 | 4 | 지연 해제의 메모리 사용량이 감당되나 | A | 감당된다. 100만 키 · 8스레드 · 0·50·50에서 606MB(7장). `kfree_rcu`로 바꾸지 않는다 |
 | 5 | 커널 5.4 빌드 호환을 계속 지키나 | A | 지킨다. 측정 VM이 5.4다 |
