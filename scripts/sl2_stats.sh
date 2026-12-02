@@ -453,7 +453,7 @@ for v in $THREADS; do
 done
 for v in $MIXES; do
     if ! [[ $v =~ ^([0-9]+):([0-9]+)$ ]] ||
-            [ $((BASH_REMATCH[1] + BASH_REMATCH[2])) -gt 100 ]; then
+            [ $((10#${BASH_REMATCH[1]} + 10#${BASH_REMATCH[2]})) -gt 100 ]; then
         die "bad mix '$v': use search:insert with a sum of at most 100"
     fi
 done
@@ -463,6 +463,26 @@ fi
 if ! is_uint "$DURATION_MS" || [ "$DURATION_MS" -lt 1 ]; then
     die "bad duration_ms: $DURATION_MS"
 fi
+
+# 앞에 0이 붙은 수(08 등)를 bash가 8진수로 읽지 않게 10진수로 바꿔 둔다.
+# 위에서 숫자인지 확인한 뒤라 10#이 안전하다.
+norm=""
+for v in $NKEYS; do
+    norm="$norm $((10#$v))"
+done
+NKEYS=${norm# }
+norm=""
+for v in $THREADS; do
+    norm="$norm $((10#$v))"
+done
+THREADS=${norm# }
+norm=""
+for v in $MIXES; do
+    norm="$norm $((10#${v%%:*})):$((10#${v##*:}))"
+done
+MIXES=${norm# }
+REPS=$((10#$REPS))
+DURATION_MS=$((10#$DURATION_MS))
 
 if [ "$(id -u)" -ne 0 ]; then
     die "needs root for insmod, rmmod and dmesg -C: run with sudo"
@@ -570,6 +590,11 @@ for ((rep = 1; rep <= REPS; rep++)); do
         done
     done
 done
+
+# 반복문이 조용히 건너뛰어도 정상 종료로 보이지 않게 한다
+if [ "$DONE" -ne "$TOTAL" ]; then
+    die "only $DONE of $TOTAL runs finished"
+fi
 
 write_summary
 print_summary
