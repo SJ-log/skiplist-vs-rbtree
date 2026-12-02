@@ -409,6 +409,9 @@ static unsigned int sl2_random_height(void)
 `equal key ⇒ 같은 노드`인 이유: `preds[l-1]`은 `preds[l]` 자신이거나 거기서 오른쪽으로 간 노드다.
 오른쪽으로 가면 키가 반드시 커지므로, 키가 같으면 같은 노드다. 그래서 `pred != prev` 비교 하나로 충분하다.
 
+**lockdep.** 같은 종류의 스핀락을 최대 21개까지 겹쳐 잡는다(remove가 지울 노드 1개와 앞 노드 최대 20개를 잡을 때).
+`CONFIG_PROVE_LOCKING`이 켜진 커널에서는 lockdep 경고가 난다. 측정 VM은 꺼져 있다.
+
 ### 기다리는 곳 두 군데
 
 | 곳                            | 기다리는 대상                           | 금방 끝나는 이유                                                           |
@@ -561,12 +564,16 @@ static void gc_push(struct sl2_node *n)
 | 3 | 해제 시점이 구현마다 다른 것을 어떻게 하나 | A | 그대로 둔다. v1·v2는 `destroy`까지 모으고 rbtree는 바로 `kfree`한다. 차이는 `bench_rbd` 실측(미루면 21 ~ 33% 느림)으로 발표에서 밝힌다(7장) |
 | 4 | 지연 해제의 메모리 사용량이 감당되나 | A | 감당된다. 100만 키 · 8스레드 · 0·50·50에서 606MB(7장). `kfree_rcu`로 바꾸지 않는다 |
 | 5 | 커널 5.4 빌드 호환을 계속 지키나 | A | 지킨다. 측정 VM이 5.4다 |
-| 6 | ARM64에서 스트레스 테스트를 누가 돌리나 | A | v2 PR마다 측정 VM에서 테스트를 한 번 더 돌린다 |
-| 7 | 통계 카운터의 옵션 이름과 출력 형식 | A, D | 옵션은 `make SL2_STATS=1`(`-DSL2_STATS`와 같다). `destroy`가 `STAT,sl2,insert_retry=,remove_retry=,insert_wait_link=,insert_wait_unlink=` 한 줄을 남긴다. 검증 실패(앞 둘)와 같은 키 대기(뒤 둘)를 따로 센다. `run_bench.sh`는 STAT 줄을 읽지 않으므로 분석할 때는 `dmesg`에서 따로 모은다 |
+| 6 | ARM64에서 스트레스 테스트를 누가 돌리나 | A | 이우신이 자기 VM에서 먼저 돌리고, v2 PR마다 강성준이 측정 VM(ARM64, 커널 5.4)에서 한 번 더 돌린다. 그대로 따라 돌릴 수 있게 PR 설명에 빌드 옵션, `insmod` 순서, 기대 출력을 적는다 |
+| 7 | 통계 카운터의 옵션 이름과 출력 형식 | A, D | 옵션은 `make SL2_STATS=1`(`-DSL2_STATS`와 같다). 형식은 `STAT,<ds>,<이름>=<값>,...`로 통일하고, v2는 `destroy`에서 `STAT,sl2,insert_retry=,remove_retry=,insert_wait_link=,insert_wait_unlink=` 한 줄을 남긴다. 검증 실패(앞 둘)와 같은 키 대기(뒤 둘)를 따로 센다. 옵션을 끄면 카운터 코드가 남지 않는다. STAT 줄을 모으는 일은 이우신이 맡았다(`scripts/sl2_stats.sh`, 별도 PR). `run_bench.sh`는 STAT 줄을 읽지 않는다 |
+
+7번에서 답과 다르게 구현한 것이 하나 있다. 답은 "스레드별 카운터를 `BENCH_CACHE_ALIGN`(128바이트)으로 정렬"이었는데,
+구현은 CPU별 변수(`DEFINE_PER_CPU`)를 쓴다. CPU마다 메모리 영역이 따로라서 서로 같은 캐시 라인을 건드리지 않으므로
+정렬의 목적(false sharing 방지)은 같다. `ds_ops`에는 구현에 스레드별 자리를 넘겨줄 방법이 없어서 이 방식을 골랐다.
 
 ### 알려진 제약
 
-- **lockdep.** 같은 종류의 스핀락을 최대 20개까지 겹쳐 잡는다. lockdep이 켜진 커널은 이걸 경고하고,
+- **lockdep.** 같은 종류의 스핀락을 최대 21개까지 겹쳐 잡는다(5장). lockdep이 켜진 커널은 이걸 경고하고,
   `spin_lock_nested()`의 하위 분류도 8개뿐이라 깔끔히 풀 수 없다. 우분투 기본 커널은 lockdep이 꺼져 있어 문제없다.
 - **1스레드 비용.** 경쟁이 없어도 insert 한 번에 락을 평균 2개 잡고 푼다. 그래서 v1(1개)보다 느릴 것으로 봤는데,
   1차 측정(2026-11-30, `nkeys` 10만)에서는 1스레드에서 v1과 같았다(`sl2`가 `sl1`의 1.01 ~ 1.05배).
