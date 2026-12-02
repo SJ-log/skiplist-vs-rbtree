@@ -1,0 +1,11 @@
+date=2026-12-02 04:28:12 +0000
+kernel=5.4.214SJKang+
+arch=aarch64
+online_cpus=8
+commit=10f4d9a
+modules=dummy rb rbw sl1 sl2 xa
+nkeys=100000
+threads=1 2 4 6 8
+mixes=100:0 50:25 0:50
+reps=3
+duration_ms=3000
