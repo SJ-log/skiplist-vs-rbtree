@@ -19,6 +19,8 @@ plot.py - run_bench.sh가 만든 CSV로 그래프를 그린다
 
 그림 한 장에는 작업 비율(탐색·삽입·삭제)마다 칸이 하나씩 있다. 범위 탐색
 실험이면 스캔 길이마다 칸을 나눈다. 길이 0은 스캔 스레드 없이 잰 기준이다.
+이때 가로축은 스캔 스레드를 뺀 워커 수다. 워커가 쓰기만 하는 CSV면
+"writer threads", 탐색이 섞여 있으면 "worker threads"라고 적는다.
 선 하나가 구현 하나이고, 점은 반복 측정의 평균, 세로 막대는 표준편차다.
 처리량은 CSV의 ops와 elapsed_ns로 다시 계산한다 (ops / elapsed_ns * 1e9).
 
@@ -278,7 +280,7 @@ def draw_points(ax, xpos, points, tlist, zorder, style):
 
 
 def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt,
-         sharey, baseline, dpi, ref=(), dummy_label=None):
+         sharey, baseline, dpi, ref=(), dummy_label=None, xlabel="threads"):
     """
     칸 여러 개짜리 그림 한 장을 그려 저장한다.
 
@@ -286,6 +288,7 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
     threads: 가로축에 놓을 스레드 수 목록
     ref: 그중 참고 값으로 그릴 스레드 수. 가로축의 오른쪽 끝에 모여 있어야 한다
     dummy_label: 이 그림에서 dummy의 범례 설명을 바꿀 때
+    xlabel: 가로축 이름
     """
     n = len(panels)
     ncols = 1 if n == 1 else 2
@@ -378,7 +381,7 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
         # sharey일 때도 칸마다 눈금 숫자를 보이게 한다
         ax.tick_params(axis="y", labelleft=True)
         if idx // ncols == nrows - 1 or idx + ncols >= n:
-            ax.set_xlabel("threads", color=INK2, fontsize=10)
+            ax.set_xlabel(xlabel, color=INK2, fontsize=10)
         if idx % ncols == 0:
             ax.set_ylabel(ylabel, color=INK2, fontsize=10)
 
@@ -449,6 +452,14 @@ def main():
         # 칸의 순서: 탐색이 많은 비율부터, 같은 비율 안에서는 스캔 길이가 짧은 것부터
         conds = sorted(runs[nkeys], key=lambda c: (-c[0][0], -c[0][1], c[1]))
         with_scan = any(scan for _, scan in conds)
+        # 범위 탐색 실험에서는 스캔 스레드가 따로 돈다. 가로축은 그것을 뺀 워커 수이고,
+        # 워커가 쓰기만 하면(탐색 0%) writer threads라고 적는다
+        if not with_scan:
+            xlabel = "threads"
+        elif all(mix[0] == 0 for mix, _ in conds):
+            xlabel = "writer threads"
+        else:
+            xlabel = "worker threads"
         threads = sorted(set(t for cond in conds for ds in runs[nkeys][cond]
                              for t in runs[nkeys][cond][ds]))
         base_t = threads[0]
@@ -534,7 +545,7 @@ def main():
              "Throughput by thread count, nkeys = {:,}".format(nkeys),
              how + "   |   higher is better", footer, tput_panels, threads, styles,
              "throughput (%s)" % unit, lambda v, _pos: "%g" % (v / scale),
-             False, None, args.dpi, ref)
+             False, None, args.dpi, ref, xlabel=xlabel)
 
         if base_t != 1:
             print("note: nkeys=%d has no 1-thread runs, skipping the speedup chart" % nkeys)
@@ -546,7 +557,7 @@ def main():
                  how + "   |   higher is better, 1x = no gain from more threads",
                  footer, speed_panels, threads, styles,
                  "speedup vs 1 thread", lambda v, _pos: "%gx" % v,
-                 True, 1.0, args.dpi, ref)
+                 True, 1.0, args.dpi, ref, xlabel=xlabel)
 
         # 범위 탐색 실험일 때만: 스캔이 워커를 얼마나 늦추는지, 스캔은 얼마나 빠른지
         if any(series for _, series in cost_panels):
@@ -556,7 +567,8 @@ def main():
                  how + "   |   1x = the scan thread costs the workers nothing",
                  footer, cost_panels, threads, styles,
                  "throughput vs no scan thread", lambda v, _pos: "%gx" % v,
-                 True, 1.0, args.dpi, ref, "dummy: harness only (no data structure)")
+                 True, 1.0, args.dpi, ref, "dummy: harness only (no data structure)",
+                 xlabel=xlabel)
         elif cost_panels:
             print("note: nkeys=%d has no runs without a scan thread (scan_len 0), "
                   "skipping the scan cost chart" % nkeys)
@@ -573,7 +585,7 @@ def main():
                  "Range scans per second by thread count, nkeys = {:,}".format(nkeys),
                  how + "   |   higher is better", footer, scan_panels, threads, styles,
                  "range scans (%s)" % sunit, lambda v, _pos: "%g" % (v / sscale),
-                 False, None, args.dpi, ref)
+                 False, None, args.dpi, ref, xlabel=xlabel)
 
     # 그림의 모든 값을 표로도 남긴다
     summary_path = stem + "_summary.csv"
