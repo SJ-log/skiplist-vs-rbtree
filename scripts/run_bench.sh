@@ -35,6 +35,11 @@
 # 비용을 재려고 일부러 돌릴 때는 -c를 주고, 그때는 .info에 counters= 줄이 남는다.
 # 카운터 값을 모으는 일은 이 스크립트가 하지 않는다.
 #
+# 모듈이 지금의 소스로 빌드된 것인지도 본다. 돌릴 모듈이 쓰는 소스 가운데 그
+# 모듈보다 나중에 바뀐 파일이 있으면 재기 전에 멈춘다 (소스를 받고 make를 잊은
+# 경우). 옛 빌드를 일부러 잴 때는 -f를 주고, 그때는 .info에
+# changed_since_build= 줄이 남는다.
+#
 # 범위 탐색 실험: -s 로 스캔 길이를 주면 그 조건에서는 스캔 스레드 하나가
 # 워커와 함께 돈다 (scan_threads=1 scan_len=<길이>). 스캔 스레드는 워커 수에
 # 들어가지 않으므로 CPU가 하나 더 필요하다. 길이 0은 스캔 스레드 없이 재는
@@ -95,6 +100,7 @@ TOTAL=0
 INFO_FILE=""
 FAIL_LOG=""
 ALLOW_COUNTERS=0    # -c: 카운터를 켠 빌드도 잰다
+ALLOW_STALE=0       # -f: 빌드한 뒤에 소스가 바뀐 모듈도 잰다
 
 usage() {
     cat <<EOF
@@ -120,6 +126,7 @@ Usage: sudo bash $0 [options]
            output under /tmp. Other options still override these.
            With -R: mixes "$RANGE_MIXES", scan lengths "$QUICK_RANGE_SCANS".
   -c       also run modules built with counters on (see below)
+  -f       also run modules that are older than their sources (see below)
   -h       show this help
 
 Thread counts above the number of online CPUs are skipped. The scan thread
@@ -127,6 +134,9 @@ needs a CPU of its own, so a scan run with N workers needs N + 1 online CPUs.
 A module built with counters on (it logs a STAT line) is refused: counting
 costs time, so its throughput cannot be compared with a normal build.
 Pass -c to measure such a build on purpose; .info then gets a counters= line.
+A module that is older than one of its sources is refused too: it is not the
+code in this tree, so the commit in .info would be wrong. Run make, or pass -f
+to measure the old build on purpose; .info then gets a changed_since_build= line.
 Build the modules first with: make
 EOF
 }
@@ -344,7 +354,7 @@ run_one() {
     printf '  %s ops/s  %s scans/s\n' "$tput" "$stput"
 }
 
-while getopts ":m:n:t:x:r:d:s:o:qRch" opt; do
+while getopts ":m:n:t:x:r:d:s:o:qRcfh" opt; do
     case $opt in
     m) MODULES=$OPTARG ;;
     n) NKEYS=$OPTARG ;;
@@ -357,6 +367,7 @@ while getopts ":m:n:t:x:r:d:s:o:qRch" opt; do
     q) QUICK=1 ;;
     R) RANGE=1 ;;
     c) ALLOW_COUNTERS=1 ;;
+    f) ALLOW_STALE=1 ;;
     h)
         usage
         exit 0
@@ -566,46 +577,71 @@ est=$((TOTAL * (DURATION_MS + 500) / 1000))
 
 # ---- 모듈이 지금의 소스로 빌드됐는가 ----
 # .info의 commit은 측정할 때의 HEAD다. 소스를 받거나 고친 뒤 make를 하지 않았으면
-# 실제로 재는 코드는 그 커밋이 아니다. 빌드된 모듈이 쓰는 소스 가운데, 가장 최근에
-# 빌드된 모듈보다 나중에 바뀐 파일이 있으면 알리고 .info에 남긴다.
-# make는 바뀐 소스를 쓰는 모듈만 다시 만든다. 그래서 모듈 하나하나와 견주지 않고
-# 가장 새 모듈과 견준다. 모듈이 쓰는 .c는 Makefile의 "bench_<이름>-objs" 줄에서 얻는다
+# 실제로 재는 코드는 그 커밋이 아니다. 그래서 돌릴 모듈마다, 그 모듈이 쓰는 소스
+# 가운데 모듈 파일보다 나중에 바뀐 것이 있는지 본다. 있으면 재기 전에 멈춘다.
+# -f를 주면 알리고 .info에 남긴 뒤 잰다.
+# 모듈이 쓰는 소스는 Makefile의 "bench_<이름>-objs" 줄에 있는 .c에서 시작해서
+# #include "..."를 따라가며 모은다 (같은 폴더, 그다음 include/). 테스트만 쓰는
+# 헤더처럼 그 모듈과 상관없는 파일은 세지 않는다. 그런 파일은 바뀌어도 make가
+# 모듈을 다시 만들지 않으므로, 세면 make를 해도 계속 멈추게 된다
 
-newest=""
-srcs=()
-for f in "$ROOT"/bench_*.ko; do
-    if [ ! -e "$f" ]; then
-        continue
-    fi
-    if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
-        newest=$f
-    fi
-    if [ -f "$ROOT/Makefile" ]; then
-        b=${f##*/}
-        objs=$(awk -v want="${b%.ko}-objs" '$1 == want && $2 ~ /=$/ {
+# local_deps FILE...: 받은 파일과, 거기서 #include "..."로 닿는 저장소 안의 파일
+local_deps() {
+    local -a queue=("$@")
+    local seen=$'\n' f d inc incs cand
+    while [ ${#queue[@]} -gt 0 ]; do
+        f=${queue[0]}
+        queue=("${queue[@]:1}")
+        case $seen in
+        *$'\n'"$f"$'\n'*) continue ;;
+        esac
+        seen+="$f"$'\n'
+        printf '%s\n' "$f"
+        d=${f%/*}
+        incs=$(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$f" || true)
+        for inc in $incs; do
+            for cand in "$d/$inc" "$ROOT/include/$inc"; do
+                if [ -f "$cand" ]; then
+                    queue+=("$cand")
+                    break
+                fi
+            done
+        done
+    done
+}
+
+changed=""
+stale_mod=""
+if [ -f "$ROOT/Makefile" ]; then
+    for m in "${mods[@]}"; do
+        first=()
+        objs=$(awk -v want="bench_$m-objs" '$1 == want && $2 ~ /=$/ {
             for (i = 3; i <= NF; i++) print $i }' "$ROOT/Makefile")
         for o in $objs; do
             if [ -f "$ROOT/${o%.o}.c" ]; then
-                srcs+=("$ROOT/${o%.o}.c")
+                first+=("$ROOT/${o%.o}.c")
             fi
         done
-    fi
-done
-for f in "$ROOT"/include/*.h "$ROOT"/harness/*.h "$ROOT"/ds/*.h; do
-    if [ -f "$f" ]; then
-        srcs+=("$f")
-    fi
-done
-changed=""
-for f in ${srcs[@]+"${srcs[@]}"}; do
-    if [ "$f" -nt "$newest" ]; then
-        changed=${f#"$ROOT"/}
-        break
-    fi
-done
+        if [ ${#first[@]} -eq 0 ]; then
+            continue
+        fi
+        while IFS= read -r f; do
+            if [ "$f" -nt "$ROOT/bench_$m.ko" ]; then
+                changed=${f#"$ROOT"/}
+                stale_mod=$m
+                break 2
+            fi
+        done <<<"$(local_deps "${first[@]}")"
+    done
+fi
 if [ -n "$changed" ]; then
-    note "$changed changed after the modules were last built"
-    note "without a new make, the commit in .info is not the code that runs"
+    if [ "$ALLOW_STALE" -eq 0 ]; then
+        echo "[STOP] $changed changed after bench_$stale_mod.ko was built" >&2
+        echo "[STOP] the module is not the code in this tree: the commit in .info would be wrong" >&2
+        die "rebuild with: make   (or pass -f to measure the old build anyway)"
+    fi
+    note "$changed changed after bench_$stale_mod.ko was built"
+    note "measuring the old build anyway (-f): the commit in .info is not the code that runs"
 fi
 # 이번에 돌릴 모듈 가운데 가장 먼저 빌드된 것의 시각도 적어 둔다
 oldest=""
