@@ -27,6 +27,13 @@
 #   - 커널 로그에 Oops, BUG, WARNING 같은 줄이 있음
 #   - RESULT 줄이 없거나 요청한 조건과 다름
 #   - 구현이 ds_ops 규칙에 없는 값을 돌려줌 (errors가 0이 아님)
+#   - 끝난 횟수가 계획한 횟수와 다름
+#
+# 분석용 카운터를 켠 빌드(예: v2의 make SL2_STATS=1)는 destroy에서
+# "STAT,<ds>,키=값,..." 줄을 남긴다. 세는 데 시간이 들어서 그 처리량은 보통
+# 빌드와 견줄 수 없다. 그래서 그런 모듈이 있으면 재기 전에 멈춘다. 카운터의
+# 비용을 재려고 일부러 돌릴 때는 -c를 주고, 그때는 .info에 counters= 줄이 남는다.
+# 카운터 값을 모으는 일은 이 스크립트가 하지 않는다.
 #
 # 범위 탐색 실험: -s 로 스캔 길이를 주면 그 조건에서는 스캔 스레드 하나가
 # 워커와 함께 돈다 (scan_threads=1 scan_len=<길이>). 스캔 스레드는 워커 수에
@@ -66,6 +73,8 @@ BAD_RE='Oops|BUG:|WARNING:|Call [Tt]race|Unable to handle kernel|Kernel panic'
 BAD_RE="$BAD_RE|soft lockup|self-detected stall|detected stalls|unknown parameter"
 
 CSV_HEADER="ds,threads,nkeys,search,insert,remove,scan_len,ops,scan_ops,elapsed_ns,rep,ops_per_sec"
+# 카운터를 켠 빌드가 남기는 줄. 다른 낱말의 끝부분(예: XSTAT,)은 고르지 않는다
+STAT_RE='\bSTAT,'
 
 MODULES=""
 NKEYS=""
@@ -85,6 +94,7 @@ DONE=0
 TOTAL=0
 INFO_FILE=""
 FAIL_LOG=""
+ALLOW_COUNTERS=0    # -c: 카운터를 켠 빌드도 잰다
 
 usage() {
     cat <<EOF
@@ -109,10 +119,14 @@ Usage: sudo bash $0 [options]
            mixes "$QUICK_MIXES", $QUICK_REPS repetition, $QUICK_DURATION_MS ms,
            output under /tmp. Other options still override these.
            With -R: mixes "$RANGE_MIXES", scan lengths "$QUICK_RANGE_SCANS".
+  -c       also run modules built with counters on (see below)
   -h       show this help
 
 Thread counts above the number of online CPUs are skipped. The scan thread
 needs a CPU of its own, so a scan run with N workers needs N + 1 online CPUs.
+A module built with counters on (it logs a STAT line) is refused: counting
+costs time, so its throughput cannot be compared with a normal build.
+Pass -c to measure such a build on purpose; .info then gets a counters= line.
 Build the modules first with: make
 EOF
 }
@@ -130,6 +144,26 @@ is_uint() {
     [[ $1 =~ ^[0-9]+$ ]]
 }
 
+# 옵션으로 받은 수. 아홉 자리까지만 받아서 산술이 넘치지 않게 한다
+is_num() {
+    [[ $1 =~ ^[0-9]{1,9}$ ]]
+}
+
+# 수의 목록을 확인하고 10진수로 고쳐서 돌려준다. $1 이름  $2 가장 작은 값  $3 목록
+# bash의 산술은 08, 09처럼 0이 앞에 붙은 수를 잘못된 8진수로 보고, 오류를 내면서
+# 그 자리의 반복문만 빠져나온다. 그래서 받은 수는 10#으로 읽어 고쳐 둔다
+num_list() {
+    local what=$1 min=$2 v out=""
+
+    for v in $3; do
+        if ! is_num "$v" || [ "$((10#$v))" -lt "$min" ]; then
+            die "bad $what: $v"
+        fi
+        out+="${out:+ }$((10#$v))"
+    done
+    echo "$out"
+}
+
 is_loaded() {
     lsmod | awk -v m="$1" 'NR > 1 && $1 == m { found = 1 } END { exit !found }'
 }
@@ -141,17 +175,36 @@ give_back() {
     fi
 }
 
+# sudo로 돌렸으면 원래 사용자로 git을 부른다 (root는 남의 저장소라고 거부당한다)
+repo_git() {
+    if [ -n "${SUDO_USER:-}" ] && command -v sudo >/dev/null 2>&1; then
+        sudo -u "$SUDO_USER" git -C "$ROOT" "$@"
+    else
+        git -C "$ROOT" "$@"
+    fi
+}
+
 git_commit() {
     local c=""
 
     if command -v git >/dev/null 2>&1; then
-        if [ -n "${SUDO_USER:-}" ] && command -v sudo >/dev/null 2>&1; then
-            c=$(sudo -u "$SUDO_USER" git -C "$ROOT" rev-parse --short HEAD 2>/dev/null) || c=""
-        else
-            c=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null) || c=""
-        fi
+        c=$(repo_git rev-parse --short HEAD 2>/dev/null) || c=""
     fi
     echo "${c:-unknown}"
+}
+
+# 빌드에 들어가는 파일에 커밋하지 않은 변경이 있는가: clean, modified, unknown
+tree_state() {
+    local s
+
+    if ! command -v git >/dev/null 2>&1 ||
+            ! s=$(repo_git status --porcelain -- Makefile harness include ds 2>/dev/null); then
+        echo unknown
+    elif [ -n "$s" ]; then
+        echo modified
+    else
+        echo clean
+    fi
 }
 
 cleanup() {
@@ -264,6 +317,14 @@ run_one() {
             "reboot before measuring again"
     fi
 
+    # 카운터를 켠 빌드는 destroy에서 STAT 줄을 남긴다. 시작할 때 모듈 파일에서
+    # 알아보지 못했어도 여기서 잡는다. 이 측정은 CSV에 넣지 않는다
+    if [ "$ALLOW_COUNTERS" -eq 0 ] && grep -q "$STAT_RE" <<<"$log"; then
+        stop_with_log "bench_$ds logged a STAT line: it was built with counters on ($cond)" \
+            "its throughput cannot be compared with a normal build" \
+            "rebuild with: make   (or pass -c to measure it anyway)"
+    fi
+
     tput=$(awk -v o="$f_ops" -v e="$f_el" 'BEGIN { printf "%.0f", o / e * 1e9 }')
     echo "$f_ds,$f_th,$f_nk,$f_se,$f_ins,$f_rem,$f_sl,$f_ops,$f_sops,$f_el,$rep,$tput" >>"$OUT"
 
@@ -283,7 +344,7 @@ run_one() {
     printf '  %s ops/s  %s scans/s\n' "$tput" "$stput"
 }
 
-while getopts ":m:n:t:x:r:d:s:o:qRh" opt; do
+while getopts ":m:n:t:x:r:d:s:o:qRch" opt; do
     case $opt in
     m) MODULES=$OPTARG ;;
     n) NKEYS=$OPTARG ;;
@@ -295,6 +356,7 @@ while getopts ":m:n:t:x:r:d:s:o:qRh" opt; do
     o) OUT=$OPTARG ;;
     q) QUICK=1 ;;
     R) RANGE=1 ;;
+    c) ALLOW_COUNTERS=1 ;;
     h)
         usage
         exit 0
@@ -328,39 +390,35 @@ fi
 
 # ---- 입력 확인 ----
 
-for v in $NKEYS; do
-    if ! is_uint "$v" || [ "$v" -lt 1 ]; then
-        die "bad nkeys value: $v"
-    fi
-done
-for v in $THREADS; do
-    if ! is_uint "$v" || [ "$v" -lt 1 ]; then
-        die "bad thread count: $v"
-    fi
-done
+# 확인한 수는 10진수로 고쳐서 둔다 (08 -> 8). 아래에서는 고친 값만 쓴다
+NKEYS=$(num_list "nkeys value" 1 "$NKEYS")
+THREADS=$(num_list "thread count" 1 "$THREADS")
+mixes=""
 for v in $MIXES; do
-    if ! [[ $v =~ ^([0-9]+):([0-9]+)$ ]] ||
-            [ $((BASH_REMATCH[1] + BASH_REMATCH[2])) -gt 100 ]; then
+    if ! [[ $v =~ ^([0-9]{1,9}):([0-9]{1,9})$ ]] ||
+            [ $((10#${BASH_REMATCH[1]} + 10#${BASH_REMATCH[2]})) -gt 100 ]; then
         die "bad mix '$v': use search:insert with a sum of at most 100"
     fi
+    mixes+="${mixes:+ }$((10#${BASH_REMATCH[1]})):$((10#${BASH_REMATCH[2]}))"
 done
-if ! is_uint "$REPS" || [ "$REPS" -lt 1 ]; then
+MIXES=$mixes
+if ! is_num "$REPS" || [ "$((10#$REPS))" -lt 1 ]; then
     die "bad repetition count: $REPS"
 fi
-if ! is_uint "$DURATION_MS" || [ "$DURATION_MS" -lt 1 ]; then
+REPS=$((10#$REPS))
+if ! is_num "$DURATION_MS" || [ "$((10#$DURATION_MS))" -lt 1 ]; then
     die "bad duration_ms: $DURATION_MS"
 fi
+DURATION_MS=$((10#$DURATION_MS))
+if [ -z "${SCANS// /}" ]; then
+    die "no scan length given: use -s \"0\" to run without a scan thread"
+fi
+SCANS=$(num_list "scan length" 0 "$SCANS")
 for v in $SCANS; do
-    if ! is_uint "$v"; then
-        die "bad scan length: $v"
-    fi
     if [ "$v" -gt 0 ]; then
         SCAN_MODE=1
     fi
 done
-if [ -z "${SCANS// /}" ]; then
-    die "no scan length given: use -s \"0\" to run without a scan thread"
-fi
 
 if [ "$(id -u)" -ne 0 ]; then
     die "needs root for insmod, rmmod and dmesg -C: run with sudo"
@@ -412,6 +470,25 @@ for m in "${mods[@]}"; do
         die "bench_$m is already loaded: sudo rmmod bench_$m, or reboot"
     fi
 done
+
+# ---- 카운터를 켠 빌드인가 ----
+# 카운터를 켠 모듈에는 destroy가 찍는 "STAT,<ds>," 글자가 들어 있다
+
+counters=()
+for m in "${mods[@]}"; do
+    if grep -aq "STAT,$m," "$ROOT/bench_$m.ko"; then
+        counters+=("$m")
+    fi
+done
+if [ ${#counters[@]} -gt 0 ]; then
+    if [ "$ALLOW_COUNTERS" -eq 0 ]; then
+        echo "[STOP] built with counters on: ${counters[*]} (the module logs a STAT line)" >&2
+        echo "[STOP] counting costs time: its throughput cannot be compared with a normal one" >&2
+        die "rebuild with: make   (or pass -c to measure it anyway)"
+    fi
+    note "counters are on in: ${counters[*]}"
+    note "do not compare this throughput with a normal build"
+fi
 
 # ---- 스레드 수: 온라인 CPU 수를 넘으면 건너뛴다 ----
 
@@ -482,7 +559,61 @@ for v in $MIXES; do
     n_mixes=$((n_mixes + 1))
 done
 TOTAL=$((REPS * n_nkeys * n_mixes * n_pairs * ${#mods[@]}))
+if [ "$TOTAL" -eq 0 ]; then
+    die "nothing to run: check the lists given with -m, -n, -t and -x"
+fi
 est=$((TOTAL * (DURATION_MS + 500) / 1000))
+
+# ---- 모듈이 지금의 소스로 빌드됐는가 ----
+# .info의 commit은 측정할 때의 HEAD다. 소스를 받거나 고친 뒤 make를 하지 않았으면
+# 실제로 재는 코드는 그 커밋이 아니다. 빌드된 모듈이 쓰는 소스 가운데, 가장 최근에
+# 빌드된 모듈보다 나중에 바뀐 파일이 있으면 알리고 .info에 남긴다.
+# make는 바뀐 소스를 쓰는 모듈만 다시 만든다. 그래서 모듈 하나하나와 견주지 않고
+# 가장 새 모듈과 견준다. 모듈이 쓰는 .c는 Makefile의 "bench_<이름>-objs" 줄에서 얻는다
+
+newest=""
+srcs=()
+for f in "$ROOT"/bench_*.ko; do
+    if [ ! -e "$f" ]; then
+        continue
+    fi
+    if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+        newest=$f
+    fi
+    if [ -f "$ROOT/Makefile" ]; then
+        b=${f##*/}
+        objs=$(awk -v want="${b%.ko}-objs" '$1 == want && $2 ~ /=$/ {
+            for (i = 3; i <= NF; i++) print $i }' "$ROOT/Makefile")
+        for o in $objs; do
+            if [ -f "$ROOT/${o%.o}.c" ]; then
+                srcs+=("$ROOT/${o%.o}.c")
+            fi
+        done
+    fi
+done
+for f in "$ROOT"/include/*.h "$ROOT"/harness/*.h "$ROOT"/ds/*.h; do
+    if [ -f "$f" ]; then
+        srcs+=("$f")
+    fi
+done
+changed=""
+for f in ${srcs[@]+"${srcs[@]}"}; do
+    if [ "$f" -nt "$newest" ]; then
+        changed=${f#"$ROOT"/}
+        break
+    fi
+done
+if [ -n "$changed" ]; then
+    note "$changed changed after the modules were last built"
+    note "without a new make, the commit in .info is not the code that runs"
+fi
+# 이번에 돌릴 모듈 가운데 가장 먼저 빌드된 것의 시각도 적어 둔다
+oldest=""
+for m in "${mods[@]}"; do
+    if [ -z "$oldest" ] || [ "$ROOT/bench_$m.ko" -ot "$oldest" ]; then
+        oldest="$ROOT/bench_$m.ko"
+    fi
+done
 
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -495,7 +626,15 @@ trap 'exit 143' TERM
     echo "arch=$(uname -m)"
     echo "online_cpus=$NCPU"
     echo "commit=$(git_commit)"
+    echo "tree=$(tree_state)"
     echo "modules=${mods[*]}"
+    echo "modules_built=$(date -r "$oldest" '+%Y-%m-%d %H:%M:%S %z')"
+    if [ -n "$changed" ]; then
+        echo "changed_since_build=$changed"
+    fi
+    if [ ${#counters[@]} -gt 0 ]; then
+        echo "counters=${counters[*]}"
+    fi
     echo "nkeys=$NKEYS"
     echo "threads=${run_threads[*]}"
     echo "mixes=$MIXES"
@@ -537,4 +676,8 @@ for ((rep = 1; rep <= REPS; rep++)); do
     done
 done
 
+# 반복문이 중간에 빠져나와도 정상 종료로 보이지 않게 한다
+if [ "$DONE" -ne "$TOTAL" ]; then
+    die "only $DONE of $TOTAL runs finished: the results in $OUT are incomplete"
+fi
 echo "DONE: $DONE runs -> $OUT"
