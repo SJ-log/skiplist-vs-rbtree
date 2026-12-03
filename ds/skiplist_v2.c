@@ -42,6 +42,16 @@
 #include <asm/barrier.h>
 
 #include "ds_ops.h"
+
+#ifdef DS_PATH_STATS
+static u64 path_candidates;
+static u64 path_moves;
+#define PATH_VISIT(n) do { if (n) path_candidates++; } while (0)
+#define PATH_MOVE() (path_moves++)
+#else
+#define PATH_VISIT(n) do { } while (0)
+#define PATH_MOVE() do { } while (0)
+#endif
 #include "skiplist.h"
 
 #define SL2_KEY_MAX	(~(u64)0)
@@ -296,10 +306,13 @@ static bool sl2_search(u64 key)
 
 	for (level = SL_MAX_LEVEL - 1; level >= 0; level--) {
 		curr = READ_ONCE(pred->next[level]);
+		PATH_VISIT(curr);
 
 		while (curr && curr->key < key) {
+			PATH_MOVE();
 			pred = curr;
 			curr = READ_ONCE(pred->next[level]);
+		PATH_VISIT(curr);
 		}
 
 		if (curr && curr->key == key) {

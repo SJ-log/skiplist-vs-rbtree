@@ -96,3 +96,16 @@ obj-m += test_mixed_xa.o
 test_mixed_xa-objs := tests/ds_mixed_stress.o ds/xarray.o
 
 endif
+
+# Diagnostic search-path counters. Do not use these modules for throughput.
+ifeq ($(DS_PATH_STATS),1)
+ccflags-y += -DDS_PATH_STATS
+obj-m += test_path_rb.o
+test_path_rb-objs := tests/path_rb.o
+
+obj-m += test_path_sl1.o
+test_path_sl1-objs := tests/path_sl1.o
+
+obj-m += test_path_sl2.o
+test_path_sl2-objs := tests/path_sl2.o
+endif

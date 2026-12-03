@@ -22,6 +22,16 @@
 
 #include "ds_ops.h"
 
+#ifdef DS_PATH_STATS
+static u64 path_candidates;
+static u64 path_moves;
+#define PATH_VISIT(n) do { if (n) path_candidates++; } while (0)
+#define PATH_MOVE() (path_moves++)
+#else
+#define PATH_VISIT(n) do { } while (0)
+#define PATH_MOVE() do { } while (0)
+#endif
+
 #define RBT_RESCHED_MASK	1023
 
 #ifdef RBT_DEFER_FREE
@@ -69,12 +79,15 @@ static struct rbt_key *rbt_find_locked(u64 key)
 	while (n) {
 		struct rbt_key *e = rb_entry(n, struct rbt_key, node);
 
+		PATH_VISIT(n);
 		if (key < e->key)
 			n = n->rb_left;
 		else if (key > e->key)
 			n = n->rb_right;
 		else
 			return e;
+		if (n)
+			PATH_MOVE();
 	}
 	return NULL;
 }
