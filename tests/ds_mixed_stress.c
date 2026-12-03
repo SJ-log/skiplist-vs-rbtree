@@ -16,8 +16,8 @@
 
 #include "ds_ops.h"
 
-#define STRESS_KEYS 256
-#define SERIAL_OPS 4096
+#define STRESS_KEYS 1024
+#define SERIAL_OPS 16384
 
 /* Call only when no worker can modify the data structure. */
 static int check_model(const bool *present)
@@ -48,11 +48,12 @@ static int check_model(const bool *present)
  */
 static int run_serial_model(void)
 {
-	bool present[STRESS_KEYS + 1] = { false };
+	static bool present[STRESS_KEYS + 1];
 	struct rnd_state random;
 	unsigned int i, key = 0, op = 0;
 	int actual = 0, expected = 0;
 
+	memset(present, false, sizeof(present));
 	prandom_seed_state(&random, 0x5eedULL);
 
 	for (i = 0; i < SERIAL_OPS; i++) {
@@ -97,8 +98,11 @@ mismatch:
 	return -EINVAL;
 }
 
-#define STRESS_THREADS 4
-#define WORKER_OPS 4096
+#define MAX_STRESS_THREADS 8
+
+static unsigned int stress_threads = 4;
+module_param_named(nthreads, stress_threads, uint, 0444);
+#define WORKER_OPS 16384
 
 struct mixed_worker {
 	struct completion ready;
@@ -132,7 +136,7 @@ static int mixed_worker_fn(void *arg)
 
 	for (i = 0; i < WORKER_OPS; i++) {
 		slot = 1 + prandom_u32_state(&random) % STRESS_KEYS;
-		key = (slot - 1) * STRESS_THREADS + worker->id + 1;
+		key = (slot - 1) * stress_threads + worker->id + 1;
 		op = prandom_u32_state(&random) % 3;
 
 		switch (op) {
@@ -182,7 +186,7 @@ static int mixed_worker_fn(void *arg)
  */
 static int run_parallel_model(void)
 {
-	static struct mixed_worker workers[STRESS_THREADS];
+	static struct mixed_worker workers[MAX_STRESS_THREADS];
 	struct completion start;
 	struct task_struct *task;
 	unsigned int i, slot, key, created = 0;
@@ -194,7 +198,7 @@ static int run_parallel_model(void)
 	memset(workers, 0, sizeof(workers));
 	init_completion(&start);
 
-	for (i = 0; i < STRESS_THREADS; i++) {
+	for (i = 0; i < stress_threads; i++) {
 		workers[i].id = i;
 		workers[i].start = &start;
 		init_completion(&workers[i].ready);
@@ -222,7 +226,7 @@ static int run_parallel_model(void)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < STRESS_THREADS; i++) {
+	for (i = 0; i < stress_threads; i++) {
 		completed += workers[i].completed;
 		if (workers[i].result) {
 			pr_err("ds_stress: %s worker=%u step=%u key=%u op=%u\n",
@@ -238,8 +242,8 @@ static int run_parallel_model(void)
 
 	/* No worker is modifying the structure during these checks. */
 	for (slot = 1; slot <= STRESS_KEYS; slot++) {
-		for (i = 0; i < STRESS_THREADS; i++) {
-			key = (slot - 1) * STRESS_THREADS + i + 1;
+		for (i = 0; i < stress_threads; i++) {
+			key = (slot - 1) * stress_threads + i + 1;
 			present = workers[i].present[slot];
 
 			if (bench_ds.search(key) != present ||
@@ -254,13 +258,13 @@ static int run_parallel_model(void)
 			cond_resched();
 	}
 
-	if (bench_ds.range(1, STRESS_KEYS * STRESS_THREADS) != count) {
+	if (bench_ds.range(1, STRESS_KEYS * stress_threads) != count) {
 		pr_err("ds_stress: %s final total mismatch\n", bench_ds.name);
 		return -EINVAL;
 	}
 
 	pr_info("ds_stress: %s parallel threads=%u ops=%u count=%llu check=0\n",
-			bench_ds.name, STRESS_THREADS, completed,
+			bench_ds.name, stress_threads, completed,
 			(unsigned long long)count);
 	return 0;
 }
@@ -268,6 +272,12 @@ static int run_parallel_model(void)
 static int __init ds_mixed_stress_init(void)
 {
 	int ret;
+
+	if (!stress_threads || stress_threads > MAX_STRESS_THREADS) {
+		pr_err("ds_stress: invalid nthreads=%u max=%u\n",
+			stress_threads, MAX_STRESS_THREADS);
+		return -EINVAL;
+	}
 
 	ret = bench_ds.init();
 	if (ret)

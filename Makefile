@@ -90,4 +90,9 @@ test_mixed_sl1-objs := tests/ds_mixed_stress.o ds/skiplist_v1.o
 
 obj-m += test_mixed_sl2.o
 test_mixed_sl2-objs := tests/ds_mixed_stress.o ds/skiplist_v2.o
+
+
+obj-m += test_mixed_xa.o
+test_mixed_xa-objs := tests/ds_mixed_stress.o ds/xarray.o
+
 endif
