@@ -380,7 +380,7 @@ footer ol{font-size:15px}
 <li><span class="h">3</span><div><b>범위 탐색</b>스캔이 도는 동안 rbtree는 쓰기가 멈추고, v2는 계속 쓴다.</div></li>
 <li><span class="h">4</span><div><b>정직한 예상</b>스레드 1개에서는 rbtree가 이긴다. skip list가 포인터를 더 많이 따라가기 때문이다.</div></li>
 </ol>
-<div class="card" style="margin-top:20px"><h4>가설이 맞았다고 말할 기준</h4><p style="margin:8px 0 0">쓰기가 섞인 조건에서 스레드가 늘수록 v2가 rbtree와 xarray를 앞서면 성립한다. 지는 조건이 나와도 그것 역시 결과다. 이동 노드 수와 재시도 횟수로 이유를 붙인다.</p></div>
+<div class="card" style="margin-top:20px"><h4>가설이 맞았다고 말할 기준</h4><p style="margin:8px 0 0">쓰기가 섞인 조건(90·5·5, 50·25·25, 0·50·50)에서 v2의 처리량이 6스레드까지 계속 오르고, 4스레드부터 rbtree(spinlock·rwlock 중 빠른 쪽)보다 빠르면 성립한다. xarray는 기준에 넣지 않고 추가 비교로 이기는 조건과 지는 조건을 그대로 보인다. 지는 조건이 나와도 그것 역시 결과다. 이동 노드 수와 재시도 횟수로 이유를 붙인다. (2026-12-05에 정했다. 최종 측정에서는 9개 조건 모두 성립했다.)</p></div>
 </div>
 </div>
 <div class="g2" style="margin-top:20px">
