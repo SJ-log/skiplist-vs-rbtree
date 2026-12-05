@@ -1,0 +1,14 @@
+date=2026-12-05 11:11:50 +0000
+kernel=5.4.214SJKang+
+arch=aarch64
+online_cpus=8
+commit=c779cb0
+tree=clean
+modules=dummy rb rbw sl1 sl2 xa
+modules_built=2026-12-05 08:39:34 +0000
+nkeys=100000
+threads=1 2 4
+mixes=0:50
+reps=5
+duration_ms=3000
+scan_lens=0 100 1000
