@@ -102,7 +102,7 @@ mismatch:
 
 static unsigned int stress_threads = 4;
 module_param_named(nthreads, stress_threads, uint, 0444);
-#define WORKER_OPS 16384
+#define WORKER_OPS 262144
 
 struct mixed_worker {
 	struct completion ready;
