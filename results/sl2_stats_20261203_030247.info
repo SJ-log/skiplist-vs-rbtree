@@ -1,0 +1,11 @@
+date=2026-12-03 03:02:47 +0000
+kernel=5.4.214SJKang+
+arch=aarch64
+online_cpus=8
+commit=f7896ab
+module=bench_sl2 (built with SL2_STATS=1)
+nkeys=32 1000 100000
+threads=1 2 4 6 8
+mixes=90:5 50:25 0:50
+reps=3
+duration_ms=3000
