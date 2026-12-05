@@ -422,6 +422,9 @@ static inline unsigned int sl_random_height(void)
 
 둘 다 `cpu_relax()`를 넣는다. VM에서는 vCPU 자체가 호스트에서 밀려날 수 있어서 가끔 길어질 수 있다(측정값이 튀는 원인 후보).
 
+기다리는 곳이 사실상 하나 더 있다. insert의 검증이 "뒤 노드가 지워지는 중"이라서 실패하면, 그 삭제가 끝날 때까지 다시 찾기를 반복한다.
+이 경로에는 `cpu_relax()`가 없다. 락을 쥔 스레드가 멈췄을 때 재시도 횟수가 크게 튀는 것을 측정에서 봤다(`docs/v2-contention.md` 4장).
+
 ---
 
 ## 6. 메모리 순서
@@ -544,7 +547,7 @@ static void gc_push(struct sl2_node *n)
 | 락          | 재진입 가능한 락         | `spinlock_t` + 같은 노드 중복 잠금 방지                               | 스핀락은 재진입이 안 된다                   |
 | 가시성      | `volatile` 필드          | `READ_ONCE` / `WRITE_ONCE` / `smp_store_release` / `smp_load_acquire` | C에는 Java의 `volatile` 보장이 없다         |
 | 메모리 할당 | 재시도 루프 안에서 `new` | 락 전에 한 번 할당, 중복 키면 `kfree`                                 | 스핀락 안에서는 잠들 수 없다                |
-| 재시도      | 즉시                     | `cpu_relax()` 후                                                      | 커널 스핀 대기 관례                         |
+| 재시도      | 즉시                     | `cpu_relax()` 후. insert의 검증 실패만 바로 다시 찾는다                                                      | 커널 스핀 대기 관례                         |
 | contains    | find 후 판정             | 전용 탐색, 찾는 즉시 종료                                             | `preds[]`/`succs[]`를 채우지 않아도 된다    |
 | 추가 연산   | 없음                     | `range`                                                               | 과제 요건(traverse)                         |
 | 양 끝       | 머리·꼬리 센티넬         | 머리 센티넬만, 끝은 `NULL`                                            | v1과 같은 노드 구조와 검사 함수를 쓰기 위해 |

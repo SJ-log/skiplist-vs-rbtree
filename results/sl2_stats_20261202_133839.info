@@ -1,0 +1,11 @@
+date=2026-12-02 13:38:39 +0900
+kernel=5.15.0WooshinLee+
+arch=x86_64
+online_cpus=8
+commit=084c38e
+module=bench_sl2 (built with SL2_STATS=1)
+nkeys=32 1000 100000
+threads=2 4 6 8
+mixes=90:5 50:25 0:50
+reps=3
+duration_ms=3000
