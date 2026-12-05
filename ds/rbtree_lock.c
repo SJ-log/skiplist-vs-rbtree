@@ -21,16 +21,7 @@
 #include <linux/types.h>
 
 #include "ds_ops.h"
-
-#ifdef DS_PATH_STATS
-static u64 path_candidates;
-static u64 path_moves;
-#define PATH_VISIT(n) do { if (n) path_candidates++; } while (0)
-#define PATH_MOVE() (path_moves++)
-#else
-#define PATH_VISIT(n) do { } while (0)
-#define PATH_MOVE() do { } while (0)
-#endif
+#include "ds_path.h"
 
 #define RBT_RESCHED_MASK	1023
 

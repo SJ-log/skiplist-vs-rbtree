@@ -14,16 +14,7 @@
 #include <linux/spinlock.h>
 
 #include "ds_ops.h"
-
-#ifdef DS_PATH_STATS
-static u64 path_candidates;
-static u64 path_moves;
-#define PATH_VISIT(n) do { if (n) path_candidates++; } while (0)
-#define PATH_MOVE() (path_moves++)
-#else
-#define PATH_VISIT(n) do { } while (0)
-#define PATH_MOVE() do { } while (0)
-#endif
+#include "ds_path.h"
 #include "skiplist.h"
 
 static struct sl_node *sl_head;
