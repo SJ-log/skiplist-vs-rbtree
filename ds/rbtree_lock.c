@@ -21,6 +21,7 @@
 #include <linux/types.h>
 
 #include "ds_ops.h"
+#include "ds_path.h"
 
 #define RBT_RESCHED_MASK	1023
 
@@ -69,12 +70,15 @@ static struct rbt_key *rbt_find_locked(u64 key)
 	while (n) {
 		struct rbt_key *e = rb_entry(n, struct rbt_key, node);
 
+		PATH_VISIT(n);
 		if (key < e->key)
 			n = n->rb_left;
 		else if (key > e->key)
 			n = n->rb_right;
 		else
 			return e;
+		if (n)
+			PATH_MOVE();
 	}
 	return NULL;
 }

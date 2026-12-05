@@ -96,3 +96,18 @@ obj-m += test_mixed_xa.o
 test_mixed_xa-objs := tests/ds_mixed_stress.o ds/xarray.o
 
 endif
+
+# Diagnostic search-path counters. Do not use these modules for throughput.
+# DS_PATH_STATS 를 ccflags-y 로 켜지 않는다. 전역 플래그라 bench_* 까지
+# 카운터가 박힌 채 빌드되고, 그 모듈은 STAT 줄을 남기지 않아 run_bench.sh 가
+# 걸러내지 못한다. 카운터는 tests/path_*.c 가 스스로 #define 한다.
+ifeq ($(DS_PATH_STATS),1)
+obj-m += test_path_rb.o
+test_path_rb-objs := tests/path_rb.o
+
+obj-m += test_path_sl1.o
+test_path_sl1-objs := tests/path_sl1.o
+
+obj-m += test_path_sl2.o
+test_path_sl2-objs := tests/path_sl2.o
+endif

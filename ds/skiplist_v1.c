@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 
 #include "ds_ops.h"
+#include "ds_path.h"
 #include "skiplist.h"
 
 static struct sl_node *sl_head;
@@ -109,10 +110,13 @@ static struct sl_node *sl_find_ge_locked(u64 key, struct sl_node **update)
 
 	for (level = SL_MAX_LEVEL - 1; level >= 0; level--) {
 		next = node->next[level];
+		PATH_VISIT(next);
 
 		while (next && next->key < key) {
+			PATH_MOVE();
 			node = next;
 			next = node->next[level];
+			PATH_VISIT(next);
 		}
 
 		if (update)
