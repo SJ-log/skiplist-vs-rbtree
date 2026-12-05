@@ -25,6 +25,13 @@ bench_xa-objs := harness/harness.o ds/xarray.o
 
 ccflags-y := -I$(src)/include
 
+# v2 재시도 카운터를 켜려면: make SL2_STATS=1
+# destroy 가 STAT 한 줄을 남긴다. 세는 것 자체가 비용이므로 분석할 때만 켜고,
+# 처리량을 재기 전에는 옵션 없이 다시 make 한다.
+ifeq ($(SL2_STATS),1)
+ccflags-y += -DSL2_STATS
+endif
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
 all:
@@ -83,4 +90,9 @@ test_mixed_sl1-objs := tests/ds_mixed_stress.o ds/skiplist_v1.o
 
 obj-m += test_mixed_sl2.o
 test_mixed_sl2-objs := tests/ds_mixed_stress.o ds/skiplist_v2.o
+
+
+obj-m += test_mixed_xa.o
+test_mixed_xa-objs := tests/ds_mixed_stress.o ds/xarray.o
+
 endif

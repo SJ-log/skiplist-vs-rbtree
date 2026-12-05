@@ -12,7 +12,13 @@ plot.py - run_bench.sh가 만든 CSV로 그래프를 그린다
     <이름>_nkeys<N>_speedup.png      1스레드의 몇 배인지 (확장성)
     <이름>_summary.csv               조건별 평균, 중앙값, 표준편차, 배수
 
-그림 한 장에는 작업 비율(탐색·삽입·삭제)마다 칸이 하나씩 있다.
+범위 탐색 실험의 CSV(run_bench.sh -R. scan_len이 0보다 큰 줄이 있다)면
+그림이 두 장 더 나온다.
+    <이름>_nkeys<N>_scan_cost.png    스캔 스레드가 없을 때의 몇 배인지
+    <이름>_nkeys<N>_scans.png        초당 범위 탐색 횟수
+
+그림 한 장에는 작업 비율(탐색·삽입·삭제)마다 칸이 하나씩 있다. 범위 탐색
+실험이면 스캔 길이마다 칸을 나눈다. 길이 0은 스캔 스레드 없이 잰 기준이다.
 선 하나가 구현 하나이고, 점은 반복 측정의 평균, 세로 막대는 표준편차다.
 처리량은 CSV의 ops와 elapsed_ns로 다시 계산한다 (ops / elapsed_ns * 1e9).
 
@@ -28,7 +34,9 @@ CSV에 dummy만 있으면 처리량 그림에도 dummy를 그린다.
 
 CSV 여러 개를 이어 붙인 파일도 받는다. 중간에 다시 나오는 머리줄은
 건너뛴다. 조건과 rep이 같은 줄이 또 나오면 반복 측정이 더 있는 것으로
-센다. 어느 쪽이든 경고 한 줄로 알린다.
+센다. 다만 같은 조건에서 ops와 elapsed_ns가 둘 다 같은 줄은 서로 다른
+측정일 수 없으므로(같은 파일을 두 번 붙인 경우) 뺀다. 어느 쪽이든 경고
+한 줄로 알린다.
 
 Ubuntu 20.04의 python3(3.8)와 python3-matplotlib(3.1)에서 돌게 썼다.
     sudo apt install python3-matplotlib
@@ -98,9 +106,12 @@ def load_rows(path):
     """CSV를 읽어 측정 한 번을 dict 하나로 만든다."""
     rows = []
     seen = defaultdict(int)     # (조건, rep) -> 지금까지 나온 횟수
+    measured = set()            # (조건, ops, elapsed_ns)
     headers = 0                 # 중간에 다시 나온 머리줄
     repeats = 0
     first_repeat = 0
+    copies = 0                  # 앞의 줄과 측정값까지 같은 줄
+    first_copy = 0
     with open(path, newline="") as f:
         reader = csv.DictReader(f)
         fields = reader.fieldnames or []
@@ -117,20 +128,33 @@ def load_rows(path):
                 headers += 1
                 continue
             try:
+                ops = int(r["ops"])
+                elapsed = int(r["elapsed_ns"])
                 row = {
                     "ds": r["ds"].strip(),
                     "threads": int(r["threads"]),
                     "nkeys": int(r["nkeys"]),
                     "mix": (int(r["search"]), int(r["insert"]), int(r["remove"])),
+                    # 스캔 길이. 0이면 스캔 스레드 없이 잰 줄이다 (열이 없어도 0으로 본다)
+                    "scan": int(r["scan_len"]) if r.get("scan_len") else 0,
                     # rep 열이 없으면 줄마다 다른 값을 줘서 짝을 짓지 않게 한다
                     "rep": int(r["rep"]) if r.get("rep") else -lineno,
-                    "tput": int(r["ops"]) / int(r["elapsed_ns"]) * 1e9,
+                    "tput": ops / elapsed * 1e9,
+                    "stput": (int(r["scan_ops"]) if r.get("scan_ops") else 0) / elapsed * 1e9,
                 }
             except (ValueError, ZeroDivisionError, TypeError, AttributeError):
                 die("%s line %d: cannot read this row" % (path, lineno))
+            cond = (row["ds"], row["threads"], row["nkeys"], row["mix"], row["scan"])
+            # elapsed_ns는 나노초라서 서로 다른 측정이 ops까지 같을 수는 없다.
+            # 둘 다 같은 줄은 같은 파일을 두 번 붙인 것이므로 한 번만 센다
+            if (cond, ops, elapsed) in measured:
+                copies += 1
+                first_copy = first_copy or lineno
+                continue
+            measured.add((cond, ops, elapsed))
             # 조건과 rep이 같은 줄이 또 나오면 몇 번째인지를 붙여서 따로 센다.
             # 이어 붙인 파일에서는 번째가 같은 줄끼리 같은 측정에서 나왔다
-            key = (row["ds"], row["threads"], row["nkeys"], row["mix"], row["rep"])
+            key = cond + (row["rep"],)
             if seen[key]:
                 repeats += 1
                 first_repeat = first_repeat or lineno
@@ -142,6 +166,10 @@ def load_rows(path):
     if headers:
         warn("%s: the header line appears %d more time(s), skipped "
              "(CSV files joined together?)" % (path, headers))
+    if copies:
+        warn("%s: %d row(s) have the same ops and elapsed_ns as an earlier row of the "
+             "same condition (first at line %d): dropped (the same file joined twice?)"
+             % (path, copies, first_copy))
     if repeats:
         warn("%s: %d row(s) repeat a condition and rep seen earlier (first at line %d): "
              "counted as extra runs" % (path, repeats, first_repeat))
@@ -215,8 +243,28 @@ def make_styles(all_names):
     return styles
 
 
-def mix_title(mix):
-    return "search %d / insert %d / remove %d (%%)" % mix
+def panel_title(mix, scan, with_scan):
+    """칸 제목. 범위 탐색 실험의 그림에서는 스캔 길이를 붙인다."""
+    title = "search %d / insert %d / remove %d (%%)" % mix
+    if not with_scan:
+        return title
+    return title + (", scan_len %d" % scan if scan else ", no scan thread")
+
+
+def ratio(runs, base):
+    """
+    runs의 처리량이 base의 몇 배인지를 (평균, 표준편차 또는 None)으로 돌려준다.
+
+    둘 다 {(몇 번째로 나온 줄인지, rep): (처리량, 초당 스캔 횟수)}다. 같은 측정에서
+    나온 줄끼리 나누고, 짝이 없으면 평균끼리 나눈다. 견줄 값이 없으면 None이다.
+    """
+    shared = sorted(k for k in set(runs) & set(base) if base[k][0] > 0)
+    if shared:
+        return mean_std([runs[k][0] / base[k][0] for k in shared])
+    base_mean = mean_std([v[0] for v in base.values()])[0] if base else 0.0
+    if base_mean > 0:
+        return (mean_std([v[0] for v in runs.values()])[0] / base_mean, None)
+    return None
 
 
 def draw_points(ax, xpos, points, tlist, zorder, style):
@@ -230,13 +278,14 @@ def draw_points(ax, xpos, points, tlist, zorder, style):
 
 
 def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt,
-         sharey, baseline, dpi, ref=()):
+         sharey, baseline, dpi, ref=(), dummy_label=None):
     """
     칸 여러 개짜리 그림 한 장을 그려 저장한다.
 
     panels: [(칸 제목, [(구현 이름, {스레드 수: (평균, 표준편차 또는 None)})])]
     threads: 가로축에 놓을 스레드 수 목록
     ref: 그중 참고 값으로 그릴 스레드 수. 가로축의 오른쪽 끝에 모여 있어야 한다
+    dummy_label: 이 그림에서 dummy의 범례 설명을 바꿀 때
     """
     n = len(panels)
     ncols = 1 if n == 1 else 2
@@ -248,24 +297,27 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
     used = series_order(set(name for _, series in panels for name, points in series
                             if any(t in points for t in threads)))
     entries = [(Line2D([], [], markeredgecolor=SURFACE, markeredgewidth=1.5,
-                       **styles[name][1]), styles[name][0]) for name in used]
+                       **styles[name][1]),
+                dummy_label if name == DUMMY and dummy_label else styles[name][0])
+               for name in used]
     if ref and used:
         # 참고 값을 어떻게 그렸는지도 범례에 한 칸으로 넣는다
         entries.append((Line2D([], [], color=INK2, linewidth=1.4, linestyle=REF_DASH,
                                marker="o", markersize=6.0, markerfacecolor=SURFACE,
                                markeredgecolor=INK2, markeredgewidth=1.5),
                         "%s threads: reference only" % ", ".join(str(t) for t in ref)))
-    legend_cols = 3 if ncols == 2 else 1
+    # 칸이 하나뿐이어도 그림 폭은 그대로 둔다. 좁히면 제목과 부제가 잘린다
+    legend_cols = 3
     legend_rows = int(math.ceil(len(entries) / float(legend_cols)))
     top_in = 0.84 + 0.26 * legend_rows + 0.52   # 제목, 부제, 범례, 칸 제목
     bottom_in = 0.85                            # 가로축 이름과 측정 환경
-    width = 5.6 if ncols == 1 else 10.0
-    height = top_in + 3.0 * nrows + 0.1 + bottom_in
+    width = 10.0
+    height = top_in + (3.4 if ncols == 1 else 3.0) * nrows + 0.1 + bottom_in
 
     fig, axes = plt.subplots(nrows, ncols, figsize=(width, height), squeeze=False,
                              sharey=sharey)
     fig.patch.set_facecolor(SURFACE)
-    left = 0.09 if ncols == 2 else 0.16
+    left = 0.09
     fig.subplots_adjust(left=left, right=0.975, top=1 - top_in / height,
                         bottom=bottom_in / height, hspace=0.45, wspace=0.17)
 
@@ -383,20 +435,24 @@ def main():
         os.makedirs(outdir)
     stem = os.path.join(outdir, os.path.splitext(os.path.basename(args.csv))[0])
 
-    # runs[nkeys][mix][ds][threads] = {(몇 번째로 나온 줄인지, rep): 처리량}
+    # runs[nkeys][(비율, 스캔 길이)][ds][threads]
+    #     = {(몇 번째로 나온 줄인지, rep): (처리량, 초당 스캔 횟수)}
     runs = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(dict))))
     for r in rows:
-        runs[r["nkeys"]][r["mix"]][r["ds"]][r["threads"]][r["run"]] = r["tput"]
+        runs[r["nkeys"]][(r["mix"], r["scan"])][r["ds"]][r["threads"]][r["run"]] = (
+            r["tput"], r["stput"])
     styles = make_styles(set(r["ds"] for r in rows))
 
     summary = []
     ref_seen = set()
     for nkeys in sorted(runs):
-        mixes = sorted(runs[nkeys], key=lambda m: (-m[0], -m[1]))
-        threads = sorted(set(t for mix in mixes for ds in runs[nkeys][mix]
-                             for t in runs[nkeys][mix][ds]))
+        # 칸의 순서: 탐색이 많은 비율부터, 같은 비율 안에서는 스캔 길이가 짧은 것부터
+        conds = sorted(runs[nkeys], key=lambda c: (-c[0][0], -c[0][1], c[1]))
+        with_scan = any(scan for _, scan in conds)
+        threads = sorted(set(t for cond in conds for ds in runs[nkeys][cond]
+                             for t in runs[nkeys][cond][ds]))
         base_t = threads[0]
-        tput_panels, speed_panels = [], []
+        tput_panels, speed_panels, cost_panels, scan_panels = [], [], [], []
         max_runs = 1
         any_std = False
 
@@ -406,44 +462,62 @@ def main():
             ref = []
         ref_seen.update(ref)
 
-        only_dummy = all(ds == DUMMY for mix in mixes for ds in runs[nkeys][mix])
+        only_dummy = all(ds == DUMMY for cond in conds for ds in runs[nkeys][cond])
         if only_dummy and not args.with_dummy:
             print("note: nkeys=%d has only dummy, drawing it in the throughput chart"
                   % nkeys)
+        show_dummy = args.with_dummy or only_dummy
 
-        for mix in mixes:
-            by_ds = runs[nkeys][mix]
-            tput_series, speed_series = [], []
+        for cond in conds:
+            mix, scan = cond
+            by_ds = runs[nkeys][cond]
+            # 같은 비율을 스캔 스레드 없이 잰 줄. 스캔이 처리량을 얼마나 깎는지의 기준이다
+            no_scan = runs[nkeys].get((mix, 0), {}) if scan else {}
+            tput_series, speed_series, cost_series, scan_series = [], [], [], []
             for ds in series_order(set(by_ds)):
-                tput_points, speed_points = {}, {}
+                tput_points, speed_points, cost_points, scan_points = {}, {}, {}, {}
                 base = by_ds[ds].get(base_t, {})
                 for t in sorted(by_ds[ds]):
                     reps = by_ds[ds][t]
-                    m, s = mean_std(list(reps.values()))
+                    tputs = [v[0] for v in reps.values()]
+                    m, s = mean_std(tputs)
                     tput_points[t] = (m, s)
                     max_runs = max(max_runs, len(reps))
                     any_std = any_std or s is not None
 
-                    # 같은 rep끼리 나눠서 배수를 구한다. 짝이 없으면 평균끼리 나눈다
-                    speed = None
-                    shared = sorted(set(reps) & set(base))
-                    if shared:
-                        speed = mean_std([reps[k] / base[k] for k in shared])
-                    elif base:
-                        speed = (m / mean_std(list(base.values()))[0], None)
+                    # 1스레드의 몇 배인지
+                    speed = ratio(reps, base)
                     if speed is not None:
                         speed_points[t] = speed
-                    summary.append([ds, nkeys, mix[0], mix[1], mix[2], t, len(reps),
-                                    "%.0f" % m, "%.0f" % median(reps.values()),
+                    # 스캔 스레드가 없을 때의 몇 배인지, 스캔은 초당 몇 번 했는지
+                    cost = scans = None
+                    if scan:
+                        cost = ratio(reps, no_scan.get(ds, {}).get(t, {}))
+                        if cost is not None:
+                            cost_points[t] = cost
+                        scans = mean_std([v[1] for v in reps.values()])
+                        scan_points[t] = scans
+                    summary.append([ds, nkeys, mix[0], mix[1], mix[2], scan, t, len(reps),
+                                    "%.0f" % m, "%.0f" % median(tputs),
                                     "" if s is None else "%.0f" % s,
                                     "" if speed is None else "%.3f" % speed[0],
+                                    "" if cost is None else "%.3f" % cost[0],
+                                    "" if scans is None else "%.0f" % scans[0],
                                     1 if t in ref else 0])
-                if ds != DUMMY or args.with_dummy or only_dummy:
+                if ds != DUMMY or show_dummy:
                     tput_series.append((ds, tput_points))
+                    if scan_points:
+                        scan_series.append((ds, scan_points))
                 if speed_points:
                     speed_series.append((ds, speed_points))
-            tput_panels.append((mix_title(mix), tput_series))
-            speed_panels.append((mix_title(mix), speed_series))
+                if cost_points:
+                    cost_series.append((ds, cost_points))
+            title = panel_title(mix, scan, with_scan)
+            tput_panels.append((title, tput_series))
+            speed_panels.append((title, speed_series))
+            if scan:
+                cost_panels.append((title, cost_series))
+                scan_panels.append((title, scan_series))
 
         if any_std:
             how = "mean of up to %d runs, bars = standard deviation" % max_runs
@@ -474,13 +548,41 @@ def main():
                  "speedup vs 1 thread", lambda v, _pos: "%gx" % v,
                  True, 1.0, args.dpi, ref)
 
+        # 범위 탐색 실험일 때만: 스캔이 워커를 얼마나 늦추는지, 스캔은 얼마나 빠른지
+        if any(series for _, series in cost_panels):
+            draw(stem + "_nkeys%d_scan_cost.png" % nkeys,
+                 "Throughput with a scan thread, relative to none, "
+                 "nkeys = {:,}".format(nkeys),
+                 how + "   |   1x = the scan thread costs the workers nothing",
+                 footer, cost_panels, threads, styles,
+                 "throughput vs no scan thread", lambda v, _pos: "%gx" % v,
+                 True, 1.0, args.dpi, ref, "dummy: harness only (no data structure)")
+        elif cost_panels:
+            print("note: nkeys=%d has no runs without a scan thread (scan_len 0), "
+                  "skipping the scan cost chart" % nkeys)
+        if any(series for _, series in scan_panels):
+            speak = max(p[0] for _, series in scan_panels for _, pts in series
+                        for p in pts.values())
+            if speak >= 1e6:
+                sunit, sscale = "M scans/s", 1e6
+            elif speak >= 1e3:
+                sunit, sscale = "K scans/s", 1e3
+            else:
+                sunit, sscale = "scans/s", 1.0
+            draw(stem + "_nkeys%d_scans.png" % nkeys,
+                 "Range scans per second by thread count, nkeys = {:,}".format(nkeys),
+                 how + "   |   higher is better", footer, scan_panels, threads, styles,
+                 "range scans (%s)" % sunit, lambda v, _pos: "%g" % (v / sscale),
+                 False, None, args.dpi, ref)
+
     # 그림의 모든 값을 표로도 남긴다
     summary_path = stem + "_summary.csv"
     with open(summary_path, "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(["ds", "nkeys", "search", "insert", "remove", "threads", "runs",
-                    "mean_ops_per_sec", "median_ops_per_sec", "stdev_ops_per_sec",
-                    "speedup_vs_1thread", "reference_only"])
+        w.writerow(["ds", "nkeys", "search", "insert", "remove", "scan_len", "threads",
+                    "runs", "mean_ops_per_sec", "median_ops_per_sec", "stdev_ops_per_sec",
+                    "speedup_vs_1thread", "vs_no_scan", "mean_scans_per_sec",
+                    "reference_only"])
         w.writerows(summary)
     print("wrote " + summary_path)
     if ref_seen:
