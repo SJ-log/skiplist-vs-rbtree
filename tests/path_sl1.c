@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+// SPDX-License-Identifier: GPL-2.0
 /*
  * path_sl1.c - Skip List V1 검색 경로 카운터 모듈
  *
