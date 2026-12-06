@@ -6,11 +6,19 @@ plot.py - run_bench.sh가 만든 CSV로 그래프를 그린다
 쓰는 법:
     python3 scripts/plot.py results/bench_20261129_163000.csv
     python3 scripts/plot.py results/bench_....csv -o figures --with-dummy
+    python3 scripts/plot.py results/bench_....csv --log
 
 원소 수(nkeys)마다 그림 두 장을, 전체에 대해 요약 표 하나를 만든다.
     <이름>_nkeys<N>_throughput.png   스레드 수별 처리량
     <이름>_nkeys<N>_speedup.png      1스레드의 몇 배인지 (확장성)
     <이름>_summary.csv               조건별 평균, 중앙값, 표준편차, 배수
+
+--log를 주면 처리량 그림을 세로축만 로그로 바꿔 한 장 더 그린다. 한 구현이
+나머지보다 수십 배 빨라서(탐색 전용의 xa) 다른 선이 바닥에 붙을 때 쓴다.
+    <이름>_nkeys<N>_throughput_log.png
+로그 축에서는 같은 간격이 같은 배수다. 선의 기울기는 처리량의 차이가 아니라
+배수를 보여 주므로 값은 눈금으로 읽는다. 다른 그림과 요약 표는 --log를
+주든 안 주든 똑같다.
 
 범위 탐색 실험의 CSV(run_bench.sh -R. scan_len이 0보다 큰 줄이 있다)면
 그림이 두 장 더 나온다.
@@ -58,7 +66,8 @@ try:
     matplotlib.use("Agg")  # 화면 없이 파일로만 그린다
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
-    from matplotlib.ticker import FuncFormatter, MaxNLocator
+    from matplotlib.ticker import (FixedLocator, FuncFormatter, MaxNLocator,
+                                   NullFormatter, NullLocator)
 except ImportError:
     sys.exit("plot.py: matplotlib is not installed: sudo apt install python3-matplotlib")
 
@@ -75,6 +84,14 @@ BAND = "#f4f4f4"    # 참고 값 뒤에 까는 바탕
 REF_ABOVE = 6
 REF_DASH = (0, (3, 2.2))    # 참고 값으로 잇는 선
 REF_DOTS = (0, (1, 2.2))    # 원래 점선인 dummy는 더 잘게 끊는다
+
+# 로그 축의 눈금 후보. 성긴 것부터 보고 눈금이 네 개 이상 나오는 첫 줄을 쓴다
+LOG_STEPS = [
+    (1,),
+    (1, 2, 5),
+    (1, 1.5, 2, 3, 5, 7),
+    (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8),
+]
 
 # 색은 구현을 따라간다. 조건이 바뀌어도 같은 구현은 늘 같은 색이다.
 # 다섯 색은 색각 이상 시뮬레이션에서도 어느 둘이든 구분되는 조합으로
@@ -269,10 +286,53 @@ def ratio(runs, base):
     return None
 
 
-def draw_points(ax, xpos, points, tlist, zorder, style):
-    """한 구현의 점 가운데 tlist에 있는 것을 선, 표식, 오차 막대로 그린다."""
+def log_range(series, threads):
+    """
+    로그 축의 아래 끝과 위 끝. 그릴 점이 없으면 None이다.
+
+    점과 오차 막대가 모두 들어가게 잡고 위아래로 조금 띄운다. 오차 막대가
+    0 아래로 내려가는 점은 평균까지만 넣는다 (로그 축에는 0이 없다).
+    """
+    lows, highs = [], []
+    for _name, points in series:
+        for t in threads:
+            if t in points:
+                m, s = points[t][0], points[t][1] or 0.0
+                lows.append(m - s if m - s > 0 else m)
+                highs.append(m + s)
+    if not lows:
+        return None
+    pad = 10 ** max(0.07 * math.log10(max(highs) / min(lows)), 0.04)
+    return min(lows) / pad, max(highs) * pad
+
+
+def log_ticks(lo, hi):
+    """
+    로그 축 lo-hi에 놓을 눈금 값.
+
+    10의 거듭제곱만으로 네 개가 안 되면 1·2·5를, 그래도 모자라면 더 촘촘한
+    값을 쓴다. 범위가 아주 좁아서 끝내 네 개가 안 나오면 빈 목록을 돌려준다.
+    """
+    first = int(math.floor(math.log10(lo)))
+    last = int(math.ceil(math.log10(hi)))
+    for subs in LOG_STEPS:
+        ticks = [s * 10.0 ** e for e in range(first, last + 1) for s in subs]
+        ticks = [v for v in ticks if lo <= v <= hi]
+        if len(ticks) >= 4:
+            return ticks
+    return []
+
+
+def draw_points(ax, xpos, points, tlist, zorder, style, floor=None):
+    """
+    한 구현의 점 가운데 tlist에 있는 것을 선, 표식, 오차 막대로 그린다.
+
+    floor: 로그 축의 아래 끝. 오차 막대가 그보다 내려가면 거기서 자른다
+    """
     errs = [points[t][1] or 0.0 for t in tlist]
     has_err = any(points[t][1] is not None for t in tlist)
+    if floor is not None:
+        errs = [[min(e, points[t][0] - floor) for t, e in zip(tlist, errs)], errs]
     ax.errorbar([xpos[t] for t in tlist], [points[t][0] for t in tlist],
                 yerr=errs if has_err else None,
                 ecolor=style["color"], elinewidth=1.2, capsize=3, capthick=1.2,
@@ -280,7 +340,7 @@ def draw_points(ax, xpos, points, tlist, zorder, style):
 
 
 def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt,
-         sharey, baseline, dpi, ref=(), dummy_label=None, xlabel="threads"):
+         sharey, baseline, dpi, ref=(), dummy_label=None, xlabel="threads", log=False):
     """
     칸 여러 개짜리 그림 한 장을 그려 저장한다.
 
@@ -289,6 +349,8 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
     ref: 그중 참고 값으로 그릴 스레드 수. 가로축의 오른쪽 끝에 모여 있어야 한다
     dummy_label: 이 그림에서 dummy의 범례 설명을 바꿀 때
     xlabel: 가로축 이름
+    log: 세로축을 로그로 그린다. 값은 모두 0보다 커야 하고, 칸마다 축을 따로
+         잡는 그림(sharey=False)에만 쓴다
     """
     n = len(panels)
     ncols = 1 if n == 1 else 2
@@ -332,6 +394,8 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
             continue
         panel_title, series = panels[idx]
         panel_top = 0.0
+        yrange = log_range(series, threads) if log else None
+        floor = yrange[0] if yrange else None
         if ref:
             ax.axvspan(xpos[ref[0]] - 0.5, len(threads) - 1 + 0.35, facecolor=BAND,
                        edgecolor="none", linewidth=0, zorder=0)
@@ -345,7 +409,8 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
             ref_ts = [t for t in ts if t in ref]
             if main_ts:
                 draw_points(ax, xpos, points, main_ts, zorder,
-                            dict(style, markeredgecolor=SURFACE, markeredgewidth=1.5))
+                            dict(style, markeredgecolor=SURFACE, markeredgewidth=1.5),
+                            floor)
             if ref_ts:
                 # 참고 값: 마지막 주 비교 점에서 점선으로 잇고 표식은 속을 비운다
                 link = main_ts[-1:] + ref_ts
@@ -356,7 +421,8 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
                             dict(style, linestyle="none",
                                  markersize=style["markersize"] * 0.8,
                                  markerfacecolor=SURFACE, markeredgecolor=style["color"],
-                                 markeredgewidth=1.5))
+                                 markeredgewidth=1.5),
+                            floor)
             panel_top = max(panel_top, max(points[t][0] + (points[t][1] or 0.0)
                                            for t in ts))
         top_value = max(top_value, panel_top)
@@ -366,9 +432,19 @@ def draw(outfile, title, subtitle, footer, panels, threads, styles, ylabel, yfmt
         ax.set_xlim(-0.35, len(threads) - 1 + 0.35)
         ax.set_xticks(list(range(len(threads))))
         ax.set_xticklabels([str(t) for t in threads])
-        if not sharey:
-            ax.set_ylim(0, panel_top * 1.1 if panel_top > 0 else 1)
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=3))
+        if yrange:
+            # 축을 바꾸면 눈금도 로그용으로 돌아가므로 눈금은 그 뒤에 정한다
+            ax.set_yscale("log")
+            ax.set_ylim(*yrange)
+            ticks = log_ticks(*yrange)
+            ax.yaxis.set_major_locator(FixedLocator(ticks) if ticks
+                                       else MaxNLocator(nbins=5, min_n_ticks=3))
+            ax.yaxis.set_minor_locator(NullLocator())
+            ax.yaxis.set_minor_formatter(NullFormatter())
+        else:
+            if not sharey:
+                ax.set_ylim(0, panel_top * 1.1 if panel_top > 0 else 1)
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=3))
         ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
         ax.grid(axis="y", color=GRID, linewidth=1, linestyle="-")
         ax.set_axisbelow(True)
@@ -419,6 +495,10 @@ def main():
                     "(default: next to the CSV)")
     ap.add_argument("--with-dummy", action="store_true",
                     help="also draw dummy in the throughput charts")
+    ap.add_argument("--log", action="store_true",
+                    help="also draw the throughput chart with a log y-axis "
+                    "(<name>_nkeys<N>_throughput_log.png): use it when one implementation "
+                    "is so much faster that the other lines sit on the floor")
     ap.add_argument("--ref-above", type=int, default=REF_ABOVE, metavar="N",
                     help="thread counts above N are reference values, drawn apart from "
                     "the main comparison (default: %(default)s; 0 draws every count "
@@ -546,6 +626,34 @@ def main():
              how + "   |   higher is better", footer, tput_panels, threads, styles,
              "throughput (%s)" % unit, lambda v, _pos: "%g" % (v / scale),
              False, None, args.dpi, ref, xlabel=xlabel)
+
+        if args.log:
+            # 같은 점을 세로축만 로그로 바꿔 한 장 더 그린다. 로그 축에는 0을 놓을 수
+            # 없으므로 처리량이 0인 점은 뺀다
+            log_panels = []
+            zeros = 0
+            for ptitle, series in tput_panels:
+                kept = []
+                for name, pts in series:
+                    positive = {t: p for t, p in pts.items() if p[0] > 0}
+                    zeros += len(pts) - len(positive)
+                    if positive:
+                        kept.append((name, positive))
+                log_panels.append((ptitle, kept))
+            if zeros:
+                warn("nkeys=%d: %d point(s) with zero throughput are left out of the "
+                     "log-scale chart" % (nkeys, zeros))
+            if any(series for _, series in log_panels):
+                draw(stem + "_nkeys%d_throughput_log.png" % nkeys,
+                     "Throughput by thread count, log scale, nkeys = {:,}".format(nkeys),
+                     how + "   |   higher is better, equal distances are equal ratios",
+                     footer, log_panels, threads, styles,
+                     "throughput (%s, log scale)" % unit,
+                     lambda v, _pos: "%g" % (v / scale),
+                     False, None, args.dpi, ref, xlabel=xlabel, log=True)
+            else:
+                print("note: nkeys=%d has no throughput above zero, skipping the "
+                      "log-scale chart" % nkeys)
 
         if base_t != 1:
             print("note: nkeys=%d has no 1-thread runs, skipping the speedup chart" % nkeys)
